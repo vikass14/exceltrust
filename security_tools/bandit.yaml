@@ -1,0 +1,9 @@
+exclude_dirs:
+  - .venv
+  - .git
+  - build
+  - dist
+  - outputs
+  - htmlcov
+
+skips: []

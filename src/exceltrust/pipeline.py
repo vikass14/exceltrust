@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import tempfile
 
 from datetime import datetime, timezone
@@ -21,7 +20,10 @@ from exceltrust.governance.security import (
     safe_join,
     validate_filename,
 )
-
+from exceltrust.governance.publication import (
+    AtomicPublisher,
+    PublicationResult,
+)
 from exceltrust.models import (
     SourceType,
     Severity,
@@ -165,40 +167,12 @@ class ExcelTrustPipeline:
         staged: Path,
         destination: Path,
         expected_checksum: str,
-    ):
-
-        # Exclusive creation prevents overwriting existing files.
-
-        created = False
-
-        try:
-
-            with staged.open("rb") as source:
-
-                with destination.open("xb") as output:
-
-                    created = True
-
-                    shutil.copyfileobj(
-                        source,
-                        output,
-                    )
-
-                    output.flush()
-                    os.fsync(output.fileno())
-
-            if sha256_file(destination) != expected_checksum:
-
-                raise PipelineError(
-                    "Published output checksum mismatch."
-                )
-
-        except BaseException:
-
-            if created:
-                destination.unlink(missing_ok=True)
-
-            raise
+    ) -> PublicationResult:
+        return AtomicPublisher().publish(
+            source=staged,
+            destination=destination,
+            expected_checksum=expected_checksum,
+        )
 
     def run(self) -> dict:
 
@@ -307,6 +281,12 @@ class ExcelTrustPipeline:
             }
 
             registered = False
+            publication_attempted = False
+            publication_completed = False
+            destination = None
+            destination_checksum = None
+            result["recovery_required"] = False
+            result["publication_state"] = "not_attempted"
 
             try:
 
@@ -371,6 +351,8 @@ class ExcelTrustPipeline:
                         )
 
                     with self.monitor.measure("validation"):
+
+                        validated_candidate_checksum = sha256_file(staged)
 
                         integrity_results = assert_file_integrity(
                             staged,
@@ -445,104 +427,136 @@ class ExcelTrustPipeline:
                                 file_id=file_id,
                             )
 
-                            results.append(result)
+                        else:
 
-                            if (
-                                config.orchestration
-                                .failure_policy.value == "stop"
-                            ):
-                                break
+                            if sha256_file(source) != source_checksum:
 
-                            continue
+                                raise PipelineError(
+                                    "Original source changed."
+                                )
 
-                        if sha256_file(source) != source_checksum:
-
-                            raise PipelineError(
-                                "Original source changed."
+                            destination_checksum = sha256_file(
+                                staged
                             )
 
-                        destination_checksum = sha256_file(
-                            staged
+                            if destination_checksum != validated_candidate_checksum:
+                                raise PipelineError("Staged workbook changed during validation.")
+
+                            checkpoint.transition(
+                                file_id,
+                                "validated",
+                                destination_checksum,
+                            )
+
+
+                    if decision.can_publish:
+                        destination = safe_join(
+                            published_root,
+                            output_name,
                         )
+
+                        audit.record(
+                            event_type="publication_prepared",
+                            component="pipeline",
+                            message="Validated output prepared for publication.",
+                            file_id=file_id,
+                            details={
+                                "destination_file": output_name,
+                                "destination_checksum": destination_checksum,
+                            },
+                        )
+
+                        with self.monitor.measure("publication"):
+
+                            publication_attempted = True
+                            result["publication_state"] = "attempted"
+                            publication = self._publish(
+                                staged,
+                                destination,
+                                destination_checksum,
+                            )
+
+                        publication_completed = True
+                        result["publication_state"] = "published"
+                        result["destination_file"] = output_name
+                        result["destination_checksum"] = destination_checksum
+                        result["directory_synced"] = publication.directory_synced
+                        if not publication.directory_synced:
+                            raise PipelineError("Publication durability not confirmed.")
 
                         checkpoint.transition(
                             file_id,
-                            "validated",
+                            "published",
                             destination_checksum,
                         )
 
-                    destination = safe_join(
-                        published_root,
-                        output_name,
-                    )
-
-                    with self.monitor.measure("publication"):
-
-                        self._publish(
-                            staged,
-                            destination,
-                            destination_checksum,
+                        result.update(
+                            {
+                                "status": "published",
+                                "destination_file": output_name,
+                                "destination_checksum": (
+                                    destination_checksum
+                                ),
+                            }
                         )
 
-                    checkpoint.transition(
-                        file_id,
-                        "published",
-                        destination_checksum,
-                    )
-
-                    result.update(
-                        {
-                            "status": "published",
-                            "destination_file": output_name,
-                            "destination_checksum": (
-                                destination_checksum
-                            ),
-                        }
-                    )
-
-                    audit.record(
-                        event_type="file_published",
-                        component="pipeline",
-                        message="Validated workbook published.",
-                        file_id=file_id,
-                    )
+                        audit.record(
+                            event_type="file_published",
+                            component="pipeline",
+                            message="Validated workbook published.",
+                            file_id=file_id,
+                        )
 
             except Exception as exc:
-
                 result["error_type"] = type(exc).__name__
+                result["status"] = "failed"
 
-                if registered:
+                # Once publication has been attempted, never assume that
+                # an exception means the final file was not created.
+                if publication_attempted:
+                    result["recovery_required"] = True
+                    result["publication_state"] = (
+                        "published" if publication_completed else "unknown"
+                    )
+                    result["destination_file"] = output_name
+                    result["destination_checksum"] = destination_checksum
+                else:
+                    try:
+                        if registered:
+                            current = checkpoint.get(file_id)["status"]
+                            if current in {"running", "validated"}:
+                                checkpoint.transition(file_id, "failed")
+                    except Exception as checkpoint_error:
+                        result["recovery_required"] = True
+                        result["checkpoint_error_type"] = type(
+                            checkpoint_error
+                        ).__name__
 
-                    current = checkpoint.get(
-                        file_id
-                    )["status"]
-
-                    if current in {"running", "validated"}:
-
-                        checkpoint.transition(
-                            file_id,
-                            "failed",
-                        )
-
-                audit.record(
-                    event_type="file_failed",
-                    component="pipeline",
-                    message="Workbook processing failed.",
-                    severity=Severity.ERROR,
-                    file_id=file_id,
-                    details={
-                        "error_type": type(exc).__name__,
-                    },
-                )
+                try:
+                    audit.record(
+                        event_type="file_failed",
+                        component="pipeline",
+                        message="Workbook processing requires review.",
+                        severity=Severity.ERROR,
+                        file_id=file_id,
+                        details={
+                            "error_type": result["error_type"],
+                            "recovery_required": result["recovery_required"],
+                            "publication_state": result["publication_state"],
+                        },
+                    )
+                except Exception as audit_error:
+                    result["recovery_required"] = True
+                    result["audit_error_type"] = type(audit_error).__name__
 
             results.append(result)
 
-            if (
+            # Stop even under CONTINUE when publication or governance
+            # state is uncertain. Do not delete or retry the output.
+            if result["recovery_required"] or (
                 result["status"] != "published"
-                and config.orchestration.failure_policy.value
-                == "stop"
+                and config.orchestration.failure_policy.value == "stop"
             ):
-
                 break
 
         summary = {
@@ -567,23 +581,30 @@ class ExcelTrustPipeline:
                 result["status"] == "rejected"
                 for result in results
             ),
+            "recovery_required_files": sum(
+                bool(result["recovery_required"]) for result in results
+            ),
             "results": results,
             "performance": self.monitor.summary(),
             "output_directory": str(run_root),
         }
 
-        audit.record(
-            event_type="run_completed",
-            component="pipeline",
-            message="Pipeline execution completed.",
-            details={
-                "published": summary["published_files"],
-                "failed": summary["failed_files"],
-                "rejected": summary["rejected_files"],
-            },
-        )
+        try:
+            audit.record(
+                event_type="run_completed",
+                component="pipeline",
+                message="Pipeline execution completed.",
+                details={
+                    "published": summary["published_files"],
+                    "failed": summary["failed_files"],
+                    "rejected": summary["rejected_files"],
+                },
+            )
 
-        summary["audit"] = audit.summary()
+            summary["audit"] = audit.summary()
+        except Exception as exc:
+            summary["audit"] = {"status": "failed", "error_type": type(exc).__name__}
+            summary["governance_error"] = True
 
         with (run_root / "run_summary.json").open(
             "x",
@@ -627,6 +648,10 @@ class ExcelTrustPipeline:
                 "status": "failed",
                 "error_type": type(exc).__name__,
             }
+
+        if summary.get("governance_error"):
+            summary["reporting"]["status"] = "failed"
+            summary["reporting"]["error_type"] = "AuditFinalisationError"
 
         # Write the updated summary to a temporary file
         # before replacing the existing summary.
