@@ -48,7 +48,7 @@ SENSITIVE_KEY_PARTS = {
     "secret",
 }
 
-TEXT_SECRET_NAMES = (
+REDACTED_FIELD_PATTERN = (
     r"password|passwd|pwd|secret|client_secret|token|access_token|"
     r"refresh_token|id_token|api_key|apikey|sig"
 )
@@ -62,7 +62,7 @@ TEXT_PATTERNS = (
     ),
     (
         re.compile(
-            r"(?i)([\"'])(" + TEXT_SECRET_NAMES + r")\1\s*:\s*"
+            r"(?i)([\"'])(" + REDACTED_FIELD_PATTERN + r")\1\s*:\s*"
             r"(\"[^\"]*\"|'[^']*'|[^\s,}\]]+)"
         ),
         r'\1\2\1: "[REDACTED]"',
@@ -75,7 +75,7 @@ TEXT_PATTERNS = (
     ),
     (
         re.compile(
-            r"(?i)\b(" + TEXT_SECRET_NAMES + r")"
+            r"(?i)\b(" + REDACTED_FIELD_PATTERN + r")"
             r"\s*[:=]\s*[^\s&;,]+"
         ),
         r"\1=[REDACTED]",
