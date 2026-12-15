@@ -1,0 +1,48 @@
+project_name: ExcelTrust Codespaces
+configuration_version: "1.0"
+
+source:
+  type: local
+  local_path: synthetic_data
+  extensions:
+    - .xlsx
+
+destination:
+  type: local
+  local_path: outputs
+  timestamped_folder: true
+  overwrite: false
+
+processing:
+  engine: openpyxl
+  values_only: true
+  recalculate_formulas: false
+  allow_cached_formula_values: true
+  preserve_formatting: true
+  preserve_macros: false
+  fail_on_protected_sheets: true
+
+validation:
+  checksum: true
+  verify_formula_removal: true
+  verify_cell_values: true
+  detect_data_loss: true
+  fail_on_validation_error: true
+
+governance:
+  audit: true
+  provenance: true
+  lineage: true
+  hash_chain_audit: true
+
+security:
+  disable_macros: true
+  disable_external_links: true
+  cleanup_temporary_files: true
+
+reporting:
+  formats:
+    - csv
+    - excel
+    - json
+    - html

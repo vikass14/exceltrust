@@ -1,0 +1,106 @@
+project_name: ExcelTrust
+configuration_version: "1.0"
+
+source:
+  type: local
+  local_path: synthetic_data
+  recursive: false
+
+  extensions:
+    - .xlsx
+    - .xlsm
+    - .xlsb
+    - .xls
+
+  exclude_patterns:
+    - "~$*"
+    - "*_values_only.*"
+
+destination:
+  type: local
+  local_path: outputs
+  use_source_folder: false
+  timestamped_folder: true
+  folder_prefix: EXCELTRUST_OUTPUT
+  filename_suffix: _values_only
+  overwrite: false
+
+processing:
+  engine: auto
+  values_only: true
+  recalculate_formulas: true
+  allow_cached_formula_values: false
+  unhide_sheets: true
+  unhide_rows: true
+  unhide_columns: true
+  remove_freeze_panes: true
+  preserve_formatting: true
+  preserve_macros: false
+  fail_on_protected_sheets: true
+  allow_external_links: false
+  max_workers: 1
+  timeout_seconds: 600
+
+validation:
+  checksum: true
+  verify_source_unchanged: true
+  verify_upload: true
+  verify_sheet_count: true
+  verify_sheet_names: true
+  verify_cell_values: true
+  verify_formula_removal: true
+  verify_data_types: true
+  detect_data_loss: true
+  verify_formatting: true
+  fail_on_excel_errors: true
+  fail_on_validation_error: true
+  numeric_absolute_tolerance: 1.0e-10
+  numeric_relative_tolerance: 1.0e-9
+
+governance:
+  audit: true
+  provenance: true
+  lineage: true
+  hash_chain_audit: true
+  record_software_versions: true
+  record_configuration_hash: true
+  include_cell_values_in_logs: false
+
+security:
+  disable_macros: true
+  disable_external_links: true
+  cleanup_temporary_files: true
+  retain_failed_files: false
+  redact_sensitive_logs: true
+  max_file_size_mb: 250
+  max_uncompressed_size_mb: 1024
+  max_zip_compression_ratio: 1000
+
+network:
+  timeout_seconds: 120
+  max_retries: 5
+  retry_min_seconds: 1.0
+  retry_max_seconds: 60.0
+  upload_chunk_size: 5242880
+
+orchestration:
+  failure_policy: quarantine
+  checkpoints: true
+  resume_interrupted_runs: true
+  skip_duplicate_content: false
+  working_directory: .exceltrust
+
+reporting:
+  formats:
+    - csv
+    - excel
+    - json
+    - html
+
+  include_processing_summary: true
+  include_validation_report: true
+  include_provenance_report: true
+  include_lineage_report: true
+  include_error_report: true
+  include_audit_trail: true
+  log_level: INFO

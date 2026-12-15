@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ExcelTrust runtime files
+.exceltrust/
+configs/*.private.yaml
+coverage.xml
