@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exceltrust"
+version = "0.1.0"
+description = "A validation-driven and auditable spreadsheet data engineering framework"
+readme = "README.md"
+requires-python = ">=3.11"
+
+dependencies = [
+    "openpyxl",
+    "pandas",
+    "numpy",
+    "requests",
+    "msal",
+    "pydantic",
+    "pydantic-settings",
+    "PyYAML",
+    "python-dotenv",
+    "tenacity",
+    "structlog",
+    "typer",
+    "rich",
+    "pandera",
+    "psutil",
+    "defusedxml"
+]
+
+[project.optional-dependencies]
+excel = [
+    "xlwings; platform_system == 'Windows'"
+]
+
+spire = [
+    "Spire.XLS"
+]
+
+dev = [
+    "pytest",
+    "pytest-cov",
+    "pytest-mock",
+    "responses",
+    "ruff",
+    "mypy",
+    "bandit",
+    "pip-audit",
+    "build",
+    "twine"
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

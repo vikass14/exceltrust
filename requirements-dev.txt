@@ -1,0 +1,10 @@
+pytest
+pytest-cov
+pytest-mock
+responses
+ruff
+mypy
+bandit
+pip-audit
+build
+twine
