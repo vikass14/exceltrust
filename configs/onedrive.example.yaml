@@ -1,0 +1,43 @@
+project_name: ExcelTrust OneDrive
+configuration_version: "1.0"
+
+source:
+  type: onedrive
+  drive_id: EXAMPLE_DRIVE_ID
+  folder_path: Incoming
+  recursive: false
+
+  extensions:
+    - .xlsx
+    - .xlsm
+
+destination:
+  type: onedrive
+  use_source_folder: true
+  timestamped_folder: true
+  folder_prefix: EXCELTRUST_OUTPUT
+  filename_suffix: _values_only
+  overwrite: false
+
+processing:
+  engine: auto
+  values_only: true
+  recalculate_formulas: true
+  allow_cached_formula_values: false
+
+validation:
+  checksum: true
+  verify_source_unchanged: true
+  verify_upload: true
+  verify_formula_removal: true
+
+governance:
+  audit: true
+  provenance: true
+  lineage: true
+  hash_chain_audit: true
+
+security:
+  disable_macros: true
+  cleanup_temporary_files: true
+  retain_failed_files: false
