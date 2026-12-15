@@ -1,0 +1,50 @@
+version: "1.0"
+
+rules:
+
+  - name: participant_id_required
+    type: not_null
+    column: participant_id
+    severity: critical
+
+  - name: participant_visit_unique
+    type: unique
+    columns:
+      - participant_id
+      - visit
+    severity: critical
+
+  - name: valid_age
+    type: range
+    column: age
+    minimum: 0
+    maximum: 120
+    allow_missing: false
+    severity: error
+
+  - name: valid_height
+    type: range
+    column: height_cm
+    minimum: 30
+    maximum: 250
+    allow_missing: true
+    severity: warning
+
+  - name: valid_region
+    type: allowed_values
+    column: region
+    values:
+      - North
+      - South
+      - East
+      - West
+    allow_missing: false
+    severity: error
+
+  - name: valid_programme_dates
+    type: relationship
+    left: programme_start
+    right: programme_end
+    comparison: le
+    allow_missing: false
+    severity: error
