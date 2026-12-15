@@ -29,6 +29,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+benchmark = [
+    "matplotlib>=3.8",
+]
 excel = [
     "xlwings; platform_system == 'Windows'"
 ]
