@@ -7,8 +7,13 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.cell.cell import ERROR_CODES
 
 from exceltrust.exceptions import WorkbookProfilingError
+from exceltrust.profiling.package_parts import (
+    blank_text_formula_results,
+    comment_drawings,
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,8 @@ class SheetProfile:
     charts: int
     images: int
     tables: int
+    blank_formula_results: int = 0
+    comments: int = 0
 
 
 @dataclass(frozen=True)
@@ -66,9 +73,19 @@ class WorkbookProfile:
 
     @property
     def missing_formula_caches(self) -> int:
+        """Formulas with no usable cached result (absent or an error)."""
 
         return sum(
             sheet.missing_formula_caches
+            for sheet in self.sheets
+        )
+
+    @property
+    def blank_formula_results(self) -> int:
+        """Formulas whose cached result is an empty string."""
+
+        return sum(
+            sheet.blank_formula_results
             for sheet in self.sheets
         )
 
@@ -93,6 +110,9 @@ class WorkbookProfile:
                 ),
                 "missing_formula_caches": (
                     self.missing_formula_caches
+                ),
+                "blank_formula_results": (
+                    self.blank_formula_results
                 ),
                 "protected_sheets": (
                     self.protected_sheets
@@ -157,6 +177,12 @@ class WorkbookProfiler:
                     for name in archive.namelist()
                 }
 
+                blank_results = blank_text_formula_results(
+                    archive
+                )
+
+                comment_vml = comment_drawings(archive)
+
             has_macros = any(
                 name.endswith("vbaproject.bin")
                 for name in names
@@ -173,7 +199,8 @@ class WorkbookProfiler:
             )
 
             has_advanced_objects = any(
-                name.startswith(
+                name not in comment_vml
+                and name.startswith(
                     (
                         "xl/slicers/",
                         "xl/slicercaches/",
@@ -184,6 +211,9 @@ class WorkbookProfiler:
                         "xl/connections",
                         "customxml/",
                         "xl/drawings/",
+                        "xl/ctrlprops/",
+                        "xl/threadedcomments/",
+                        "xl/persons/",
                     )
                 )
                 for name in names
@@ -221,6 +251,13 @@ class WorkbookProfiler:
                 populated = 0
                 formulas = 0
                 missing_caches = 0
+                blank_formulas = 0
+                comments = 0
+
+                sheet_blanks = blank_results.get(
+                    sheet.title,
+                    set(),
+                )
 
                 cached_sheet = cached_workbook[sheet.title]
 
@@ -245,11 +282,20 @@ class WorkbookProfiler:
                         if cell.value is not None:
                             populated += 1
 
+                        if cell.comment is not None:
+                            comments += 1
+
                         if cell.data_type == "f":
 
                             formulas += 1
 
-                            if cached_value is None:
+                            if cell.coordinate in sheet_blanks:
+                                blank_formulas += 1
+
+                            elif (
+                                cached_value is None
+                                or cached_value in ERROR_CODES
+                            ):
                                 missing_caches += 1
 
                 profiles.append(
@@ -280,6 +326,8 @@ class WorkbookProfiler:
                         charts=len(sheet._charts),
                         images=len(sheet._images),
                         tables=len(sheet.tables),
+                        blank_formula_results=blank_formulas,
+                        comments=comments,
                     )
                 )
 

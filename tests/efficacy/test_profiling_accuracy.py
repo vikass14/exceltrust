@@ -160,10 +160,9 @@ def test_charts_are_counted(plain):
     assert profile.has_advanced_objects
 
 
-def test_cell_comments_block_conversion(plain, tmp_path):
-    """Comments live under xl/drawings/, so the profiler treats them as
-    advanced objects. That is safe but strict: a workbook whose only
-    feature is a cell comment cannot use the openpyxl engine."""
+def test_cell_comments_are_allowed_and_preserved(plain, tmp_path):
+    """Comments use a VML drawing under xl/drawings/. That drawing alone
+    must not block conversion, and the comment must survive it."""
 
     from openpyxl import load_workbook
 
@@ -171,10 +170,50 @@ def test_cell_comments_block_conversion(plain, tmp_path):
     book.active["A1"].comment = Comment("check this", "reviewer")
     book.save(plain)
 
+    profile = WorkbookProfiler().profile(plain)
+
+    assert not profile.has_advanced_objects
+    assert profile.sheets[0].comments == 1
+
+    destination = tmp_path / "out.xlsx"
+    OpenPyXLEngine().convert_values_only(plain, destination)
+
+    comment = load_workbook(destination).active["A1"].comment
+
+    assert comment is not None
+    assert comment.text == "check this"
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "xl/ctrlProps/ctrlProp1.xml",
+        "xl/threadedComments/threadedComment1.xml",
+    ],
+)
+def test_comments_with_controls_or_threads_still_block(plain, tmp_path, part):
+    """Form controls and modern threaded comments would be lost by
+    openpyxl, so they keep the workbook away from that engine."""
+
+    from openpyxl import load_workbook
+
+    book = load_workbook(plain)
+    book.active["A1"].comment = Comment("check this", "reviewer")
+    book.save(plain)
+
+    add_parts(plain, {part: b"x"})
+
     assert WorkbookProfiler().profile(plain).has_advanced_objects
 
     with pytest.raises(EngineError):
         OpenPyXLEngine().convert_values_only(plain, tmp_path / "out.xlsx")
+
+
+def test_vml_drawing_without_comments_still_blocks(plain, tmp_path):
+
+    add_parts(plain, {"xl/drawings/vmlDrawing1.vml": b"<xml/>"})
+
+    assert WorkbookProfiler().profile(plain).has_advanced_objects
 
 
 def test_complexity_rises_with_risk(plain, featured):

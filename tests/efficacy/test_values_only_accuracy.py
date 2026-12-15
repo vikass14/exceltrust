@@ -17,7 +17,7 @@ from workbook_factory import inject_formula_caches
 
 from exceltrust.engines.openpyxl_engine import OpenPyXLEngine
 from exceltrust.engines.selector import EngineSelector
-from exceltrust.exceptions import FormulaValidationError
+from exceltrust.exceptions import EngineSelectionError, FormulaValidationError
 from exceltrust.governance.checksum import sha256_file
 from exceltrust.profiling.workbook_profiler import WorkbookProfiler
 
@@ -289,15 +289,9 @@ def test_error_results_are_refused_not_written(tmp_path):
     assert not destination.exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: the profiler does not count #DIV/0!-style error caches as "
-        "unusable, so the selector approves openpyxl and the engine then "
-        "refuses the same workbook."
-    ),
-)
 def test_selector_and_engine_agree_on_error_caches(tmp_path):
+    """An error result such as #DIV/0! is not a usable value, so the
+    profiler must report it and the selector must refuse up front."""
 
     path = tmp_path / "errors.xlsx"
 
@@ -311,30 +305,67 @@ def test_selector_and_engine_agree_on_error_caches(tmp_path):
 
     assert profile.missing_formula_caches == 1
 
+    with pytest.raises(EngineSelectionError):
+        EngineSelector().select(
+            profile,
+            recalculate_formulas=False,
+            allow_cached_values=True,
+        )
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "LIMITATION: a formula that returns an empty string (common in "
-        'IF(x,"",y) blanks) is read back as "no cached value", so the '
-        "whole workbook is refused."
-    ),
-)
+
 def test_empty_string_results_are_converted(tmp_path):
+    """IF(x,"",y) blanks are everywhere in real workbooks. Excel shows them
+    as empty cells, so the values-only output leaves those cells empty."""
 
     path = tmp_path / "blank.xlsx"
 
     workbook = Workbook()
     workbook.active["A1"] = '=IF(TRUE,"","x")'
+    workbook.active["A2"] = '=IF(FALSE,"","x")'
+    workbook.active["A3"] = 5
     workbook.save(path)
 
-    inject_formula_caches(path, {"sheet1.xml": {"A1": ""}})
+    inject_formula_caches(path, {"sheet1.xml": {"A1": "", "A2": "x"}})
 
-    OpenPyXLEngine().convert_values_only(
+    profile = WorkbookProfiler().profile(path)
+
+    assert profile.missing_formula_caches == 0
+    assert profile.blank_formula_results == 1
+
+    destination = tmp_path / "out.xlsx"
+
+    result = OpenPyXLEngine().convert_values_only(
         path,
-        tmp_path / "out.xlsx",
+        destination,
         allow_cached_values=True,
     )
+
+    assert result.formulas_replaced == 2
+
+    sheet = load_workbook(destination).active
+
+    assert sheet["A1"].value is None
+    assert sheet["A2"].value == "x"
+    assert sheet["A3"].value == 5
+
+
+def test_formula_without_any_cache_is_still_refused(tmp_path):
+    """The blank-result fix must not let uncached formulas through."""
+
+    path = tmp_path / "uncached.xlsx"
+
+    workbook = Workbook()
+    workbook.active["A1"] = '=IF(TRUE,"","x")'
+    workbook.save(path)
+
+    assert WorkbookProfiler().profile(path).missing_formula_caches == 1
+
+    with pytest.raises(FormulaValidationError):
+        OpenPyXLEngine().convert_values_only(
+            path,
+            tmp_path / "out.xlsx",
+            allow_cached_values=True,
+        )
 
 
 def test_larger_workbook_converts_exactly(tmp_path):
