@@ -47,7 +47,7 @@ jobs:
             --cov=exceltrust \
             --cov-report=term-missing \
             --cov-report=xml \
-            --cov-fail-under=80 \
+            --cov-fail-under=85 \
             --junitxml=test-results.xml
 
       - name: Upload coverage and test results
