@@ -226,3 +226,25 @@ __marimo__/
 .exceltrust/
 configs/*.private.yaml
 coverage.xml
+# Generated pipeline outputs
+/outputs/
+
+# Generated synthetic datasets
+/synthetic_data/pipeline_demo_*/
+/synthetic_data/comprehensive_demo_*/
+
+# Generated processing outputs
+/outputs/
+
+# Test coverage outputs
+/htmlcov/
+/coverage.xml
+.coverage
+.coverage.*
+
+# Python test caches
+.pytest_cache/
+__pycache__/
+# Generated demonstration workbooks
+/synthetic_data/connector_demo_*.xlsx
+/synthetic_data/integrity_demo.xlsx
