@@ -55,6 +55,9 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "efficacy: end-to-end checks that ExcelTrust achieves its purpose on realistic inputs",
+]
 
 [tool.ruff]
 line-length = 100

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -28,6 +28,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -39,17 +40,64 @@ jobs:
       - name: Check dependencies
         run: python -m pip check
 
-      - name: Run automated tests
+      - name: Run unit and efficacy tests
         run: |
-          python -m pytest tests/ -v \
+          python -m pytest tests/ \
+            -rxX \
             --cov=exceltrust \
             --cov-report=term-missing \
-            --cov-report=xml
+            --cov-report=xml \
+            --cov-fail-under=85 \
+            --junitxml=test-results.xml
 
-      - name: Upload coverage report
+      - name: Upload coverage and test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-python-${{ matrix.python-version }}
-          path: coverage.xml
+          name: test-results-python-${{ matrix.python-version }}
+          path: |
+            coverage.xml
+            test-results.xml
           if-no-files-found: ignore
+
+  installed-package:
+    name: Installed wheel smoke test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install the wheel into a clean environment
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/python -m pip install dist/*.whl pytest pytest-mock responses
+
+      - name: Import every module from the installed wheel
+        working-directory: /tmp
+        run: |
+          /tmp/clean/bin/python - <<'PY'
+          import importlib, pkgutil, exceltrust
+          assert "site-packages" in exceltrust.__path__[0], exceltrust.__path__
+          names = [m.name for m in pkgutil.walk_packages(exceltrust.__path__, "exceltrust.")]
+          for name in names:
+              importlib.import_module(name)
+          print(f"Imported {len(names)} modules from the installed wheel")
+          PY
+
+      - name: Run efficacy tests against the installed wheel
+        run: |
+          cp -r tests /tmp/installed-tests
+          cd /tmp
+          /tmp/clean/bin/python -m pytest installed-tests/efficacy -q -rxX \
+            -p no:cacheprovider -o markers="efficacy: efficacy checks"

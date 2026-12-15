@@ -7,6 +7,7 @@ import tempfile
 import time
 
 from pathlib import Path
+from zipfile import ZipFile
 
 from openpyxl import load_workbook
 
@@ -23,6 +24,10 @@ from exceltrust.exceptions import (
 )
 
 from exceltrust.governance.checksum import sha256_file
+
+from exceltrust.profiling.package_parts import (
+    blank_text_formula_results,
+)
 
 from exceltrust.profiling.workbook_profiler import (
     WorkbookProfiler,
@@ -124,7 +129,11 @@ class OpenPyXLEngine(BaseEngine):
         cached = None
 
         replaced = 0
+        blanked = 0
         published = False
+
+        with ZipFile(source) as archive:
+            blank_results = blank_text_formula_results(archive)
 
         destination.parent.mkdir(
             parents=True,
@@ -155,6 +164,11 @@ class OpenPyXLEngine(BaseEngine):
 
                     cached_sheet = cached[sheet.title]
 
+                    sheet_blanks = blank_results.get(
+                        sheet.title,
+                        set(),
+                    )
+
                     for row in sheet.iter_rows():
 
                         for cell in row:
@@ -167,6 +181,18 @@ class OpenPyXLEngine(BaseEngine):
                             ]
 
                             value = cached_cell.value
+
+                            if (
+                                value is None
+                                and cell.coordinate in sheet_blanks
+                            ):
+
+                                # Excel shows an empty-text result as a
+                                # blank cell, so values-only leaves it empty.
+                                cell.value = None
+                                blanked += 1
+                                replaced += 1
+                                continue
 
                             if (
                                 value is None
@@ -218,11 +244,23 @@ class OpenPyXLEngine(BaseEngine):
 
                 if (
                     output_profile.total_populated_cells
-                    != profile.total_populated_cells
+                    != profile.total_populated_cells - blanked
                 ):
 
                     raise EngineError(
                         "Populated cell count changed."
+                    )
+
+                if sum(
+                    sheet.comments
+                    for sheet in output_profile.sheets
+                ) != sum(
+                    sheet.comments
+                    for sheet in profile.sheets
+                ):
+
+                    raise EngineError(
+                        "Cell comments were not preserved."
                     )
 
                 if replaced != profile.total_formulas:
