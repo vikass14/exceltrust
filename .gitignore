@@ -226,3 +226,8 @@ __marimo__/
 .exceltrust/
 configs/*.private.yaml
 coverage.xml
+# Generated pipeline outputs
+/outputs/
+
+# Generated demonstration datasets
+/synthetic_data/pipeline_demo_*/

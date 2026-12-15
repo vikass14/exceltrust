@@ -120,7 +120,28 @@ def run(
         )
 
     console.print(table)
+    reporting = summary.get("reporting", {})
 
+    if reporting.get("status") == "success":
+
+        console.print(
+            "[green]Reports generated:[/green]",
+            reporting["total_reports"],
+        )
+
+        console.print(
+            "Report directory:",
+            reporting["directory"],
+        )
+
+    elif reporting.get("status") == "failed":
+
+        console.print(
+            "[red]Report generation failed:[/red]",
+            reporting.get("error_type"),
+        )
+
+        raise typer.Exit(code=3)
     if (
         summary["failed_files"]
         or summary["rejected_files"]

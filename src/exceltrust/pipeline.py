@@ -16,7 +16,7 @@ from exceltrust.exceptions import PipelineError
 
 from exceltrust.governance.checksum import sha256_file
 from exceltrust.governance.audit import AuditTrail
-
+from exceltrust.reporting.manager import ReportingManager
 from exceltrust.governance.security import (
     safe_join,
     validate_filename,
@@ -601,5 +601,75 @@ class ExcelTrustPipeline:
             run_root / "performance_metrics.csv",
             index=False,
         )
+        reporting_manager = ReportingManager()
+
+        try:
+
+            manifest = reporting_manager.generate(
+                summary=summary,
+                performance=self.monitor.to_dataframe(),
+                output_directory=run_root / "reports",
+                formats=tuple(
+                    item.value
+                    for item in config.reporting.formats
+                ),
+            )
+
+            summary["reporting"] = {
+                "status": "success",
+                "total_reports": manifest["total_reports"],
+                "directory": str(run_root / "reports"),
+            }
+
+        except Exception as exc:
+
+            summary["reporting"] = {
+                "status": "failed",
+                "error_type": type(exc).__name__,
+            }
+
+        # Write the updated summary to a temporary file
+        # before replacing the existing summary.
+
+        summary_path = run_root / "run_summary.json"
+
+        temporary_summary = None
+
+        try:
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=run_root,
+                prefix=".summary_",
+                suffix=".tmp",
+                delete=False,
+            ) as file:
+
+                temporary_summary = Path(file.name)
+
+                json.dump(
+                    summary,
+                    file,
+                    indent=2,
+                    allow_nan=False,
+                )
+
+                file.flush()
+                os.fsync(file.fileno())
+
+            os.replace(
+                temporary_summary,
+                summary_path,
+            )
+
+        finally:
+
+            if temporary_summary is not None:
+
+                temporary_summary.unlink(
+                    missing_ok=True
+                )
 
         return summary
+
