@@ -63,22 +63,11 @@ def test_non_sensitive_data_is_left_alone():
     assert redact_sensitive(payload) == payload
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: secrets inside JSON-style text are not redacted, because the "
-        'pattern expects password= or password: and not "password": '
-    ),
-)
 def test_json_body_in_error_message_is_redacted():
 
     assert SECRET not in redact_text(f'{{"password": "{SECRET}"}}')
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: HTTP Basic credentials are not redacted, only Bearer.",
-)
 def test_basic_auth_header_is_redacted():
 
     assert "dXNlcjpwYXNz" not in redact_text(
@@ -86,31 +75,28 @@ def test_basic_auth_header_is_redacted():
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a bare token=... in text is not redacted.",
-)
 def test_bare_token_parameter_is_redacted():
 
     assert SECRET not in redact_text(f"token={SECRET}")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: keys such as secretKey, pwd and ClientSecretValue are missed.",
-)
 @pytest.mark.parametrize("key", ["secretKey", "pwd", "ClientSecretValue"])
 def test_common_secret_key_variants_are_detected(key):
 
     assert is_sensitive_key(key)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: values inside a set are returned without redaction.",
-)
 def test_sets_are_redacted():
 
     result = redact_sensitive({"values": {f"password={SECRET}"}})
 
     assert SECRET not in str(result)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Basic information about the run", "Processed 10 rows in sheet Data"],
+)
+def test_ordinary_text_is_not_over_redacted(text):
+
+    assert redact_text(text) == text

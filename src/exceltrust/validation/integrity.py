@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 from exceltrust.config import SecurityConfig
@@ -167,6 +168,8 @@ def validate_zip_workbook(
 
     except (
         zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
         OSError,
         RuntimeError,
         NotImplementedError,

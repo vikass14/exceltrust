@@ -40,7 +40,33 @@ SENSITIVE_KEYS = {
     "cell_values",
 }
 
+SENSITIVE_KEY_PARTS = {
+    "password",
+    "passwd",
+    "pwd",
+    "passcode",
+    "secret",
+}
+
+TEXT_SECRET_NAMES = (
+    r"password|passwd|pwd|secret|client_secret|token|access_token|"
+    r"refresh_token|id_token|api_key|apikey|sig"
+)
+
 TEXT_PATTERNS = (
+    (
+        re.compile(
+            r"(?i)\bAuthorization\s*[:=]\s*Basic\s+[^\s,;\"']+"
+        ),
+        "Authorization: Basic [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)([\"'])(" + TEXT_SECRET_NAMES + r")\1\s*:\s*"
+            r"(\"[^\"]*\"|'[^']*'|[^\s,}\]]+)"
+        ),
+        r'\1\2\1: "[REDACTED]"',
+    ),
     (
         re.compile(
             r"(?i)\bBearer\s+[^\s,;]+"
@@ -49,10 +75,8 @@ TEXT_PATTERNS = (
     ),
     (
         re.compile(
-            r"(?i)\b("
-            r"password|client_secret|access_token|"
-            r"refresh_token|api_key|sig"
-            r")\s*[:=]\s*[^\s&;,]+"
+            r"(?i)\b(" + TEXT_SECRET_NAMES + r")"
+            r"\s*[:=]\s*[^\s&;,]+"
         ),
         r"\1=[REDACTED]",
     ),
@@ -100,6 +124,11 @@ def is_sensitive_key(key: str) -> bool:
         or normalised.endswith(
             ("_password", "_secret", "_token", "_api_key")
         )
+        or bool(
+            SENSITIVE_KEY_PARTS.intersection(
+                normalised.split("_")
+            )
+        )
     )
 
 
@@ -128,7 +157,7 @@ def redact_sensitive(data: Any) -> Any:
             for key, value in data.items()
         }
 
-    if isinstance(data, (list, tuple)):
+    if isinstance(data, (list, tuple, set, frozenset)):
         return [
             redact_sensitive(value)
             for value in data

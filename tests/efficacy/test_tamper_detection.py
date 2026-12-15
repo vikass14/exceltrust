@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import random
 import zipfile
-import zlib
 
 import pytest
 from openpyxl import Workbook
@@ -114,13 +113,6 @@ def failed(results):
     )
 
 
-ZLIB_BUG = (
-    "BUG: validate_zip_workbook does not catch zlib.error, so a workbook "
-    "with a damaged compressed stream crashes the validator instead of "
-    "producing a FAILED result."
-)
-
-
 def test_corrupted_compressed_data_is_detected(workbook):
     """Flip a byte inside a compressed worksheet: the ZIP CRC must fail."""
 
@@ -133,10 +125,7 @@ def test_corrupted_compressed_data_is_detected(workbook):
     data[start + info.compress_size // 2] ^= 0xFF
     workbook.write_bytes(bytes(data))
 
-    try:
-        results = validate_file_integrity(workbook)
-    except zlib.error:
-        pytest.xfail(ZLIB_BUG)
+    results = validate_file_integrity(workbook)
 
     assert failed(results)
 
@@ -247,10 +236,7 @@ def test_random_corruption_never_crashes_the_validator(workbook, seed):
 
     workbook.write_bytes(bytes(data))
 
-    try:
-        results = validate_file_integrity(workbook)
-    except zlib.error:
-        pytest.xfail(ZLIB_BUG)
+    results = validate_file_integrity(workbook)
 
     assert results
     assert all(
