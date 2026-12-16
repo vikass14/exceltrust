@@ -34,8 +34,11 @@ def run_command(
     error_type = None
 
     try:
-
-        completed = subprocess.run(
+        # Internal security-tool runner.
+        # Production commands originate from build_commands().
+        # Callers must provide trusted argument lists.
+        # Shell execution is disabled.
+        completed = subprocess.run(  # nosec B603
             command,
             cwd=PROJECT_ROOT,
             capture_output=True,
