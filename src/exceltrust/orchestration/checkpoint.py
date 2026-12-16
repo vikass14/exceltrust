@@ -1,11 +1,16 @@
+
 """Persistent single-writer pipeline checkpoints."""
+
+from __future__ import annotations
 
 import json
 import os
 import tempfile
 
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 
 from exceltrust.exceptions import CheckpointError
 from exceltrust.governance.checksum import sha256_json
@@ -40,6 +45,9 @@ class CheckpointStore:
         self.run_id = run_id
         self.configuration_hash = configuration_hash
 
+        self._lock = RLock()
+        self._requires_reload = False
+
         self.path.parent.mkdir(
             parents=True,
             exist_ok=True,
@@ -60,18 +68,54 @@ class CheckpointStore:
 
             self.save()
 
-    def save(self):
+    @staticmethod
+    def utc_now() -> str:
 
-        self.state["updated_at"] = datetime.now(
+        return datetime.now(
             timezone.utc
         ).isoformat()
 
+    def _assert_writable(self):
+
+        if self._requires_reload:
+
+            raise CheckpointError(
+                "Checkpoint persistence is uncertain. "
+                "Reload before further changes."
+            )
+
+    def _sync_directory(self):
+
+        if os.name != "posix":
+
+            return
+
+        descriptor = os.open(
+            self.path.parent,
+            os.O_RDONLY | os.O_DIRECTORY,
+        )
+
+        try:
+
+            os.fsync(descriptor)
+
+        finally:
+
+            os.close(descriptor)
+
+    def _persist(self, candidate: dict):
+
+        candidate = deepcopy(candidate)
+
+        candidate["updated_at"] = self.utc_now()
+
         envelope = {
-            "state": self.state,
-            "sha256": sha256_json(self.state),
+            "state": candidate,
+            "sha256": sha256_json(candidate),
         }
 
         temporary_path = None
+        replacement_attempted = False
 
         try:
 
@@ -92,14 +136,25 @@ class CheckpointStore:
                 )
 
                 file.flush()
+
                 os.fsync(file.fileno())
+
+            replacement_attempted = True
 
             os.replace(
                 temporary_path,
                 self.path,
             )
 
+            self._sync_directory()
+
+            self.state = candidate
+
         except Exception:
+
+            if replacement_attempted:
+
+                self._requires_reload = True
 
             raise CheckpointError(
                 "Unable to persist checkpoint."
@@ -108,67 +163,196 @@ class CheckpointStore:
         finally:
 
             if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+
+                try:
+
+                    temporary_path.unlink(
+                        missing_ok=True
+                    )
+
+                except OSError:
+
+                    pass
+
+    def save(self):
+
+        with self._lock:
+
+            self._assert_writable()
+
+            self._persist(self.state)
 
     def load(self):
 
-        try:
+        with self._lock:
 
-            with self.path.open(
-                encoding="utf-8"
-            ) as file:
+            try:
 
-                envelope = json.load(file)
+                with self.path.open(
+                    encoding="utf-8"
+                ) as file:
 
-            state = envelope["state"]
+                    envelope = json.load(file)
 
-            if envelope["sha256"] != sha256_json(state):
-                raise ValueError("Checksum mismatch.")
+                state = envelope["state"]
 
-            if state["version"] != "1.0":
-                raise ValueError("Unsupported version.")
+                if (
+                    envelope["sha256"]
+                    != sha256_json(state)
+                ):
 
-            if state["run_id"] != self.run_id:
-                raise ValueError("Run identifier mismatch.")
+                    raise ValueError(
+                        "Checksum mismatch."
+                    )
 
-            if (
-                state["configuration_hash"]
-                != self.configuration_hash
-            ):
-                raise ValueError("Configuration changed.")
+                if state["version"] != "1.0":
 
-            for record in state["files"].values():
+                    raise ValueError(
+                        "Unsupported version."
+                    )
 
-                if record["status"] not in self.ALLOWED_TRANSITIONS:
-                    raise ValueError("Invalid processing state.")
+                if state["run_id"] != self.run_id:
 
-            return state
+                    raise ValueError(
+                        "Run identifier mismatch."
+                    )
 
-        except Exception:
+                if (
+                    state["configuration_hash"]
+                    != self.configuration_hash
+                ):
 
-            raise CheckpointError(
-                "Checkpoint verification failed."
-            ) from None
+                    raise ValueError(
+                        "Configuration changed."
+                    )
+
+                if not isinstance(
+                    state["files"], dict
+                ):
+
+                    raise ValueError(
+                        "Invalid file records."
+                    )
+
+                for record in state["files"].values():
+
+                    if (
+                        record["status"]
+                        not in self.ALLOWED_TRANSITIONS
+                    ):
+
+                        raise ValueError(
+                            "Invalid processing state."
+                        )
+
+                    if not record["source_checksum"]:
+
+                        raise ValueError(
+                            "Missing source checksum."
+                        )
+
+                    if record["status"] in {
+                        "validated",
+                        "published",
+                    }:
+
+                        if not record.get(
+                            "destination_checksum"
+                        ):
+
+                            raise ValueError(
+                                "Missing destination checksum."
+                            )
+
+                    intent = record.get(
+                        "publication_intent"
+                    )
+
+                    if intent is not None:
+
+                        if not isinstance(intent, dict):
+
+                            raise ValueError(
+                                "Invalid publication intent."
+                            )
+
+                        if not intent.get(
+                            "destination_reference"
+                        ):
+
+                            raise ValueError(
+                                "Missing destination reference."
+                            )
+
+                        if (
+                            intent.get("expected_checksum")
+                            != record.get(
+                                "destination_checksum"
+                            )
+                        ):
+
+                            raise ValueError(
+                                "Publication checksum mismatch."
+                            )
+
+                return state
+
+            except Exception:
+
+                raise CheckpointError(
+                    "Checkpoint verification failed."
+                ) from None
+
+    def reload(self):
+
+        with self._lock:
+
+            self.state = self.load()
+
+            self._sync_directory()
+
+            self._requires_reload = False
+
+            return deepcopy(self.state)
 
     def register(
         self,
         file_id: str,
         source_checksum: str,
+        source_reference: str | None = None,
     ):
 
-        if file_id in self.state["files"]:
+        with self._lock:
 
-            raise CheckpointError(
-                "File already registered."
-            )
+            self._assert_writable()
 
-        self.state["files"][file_id] = {
-            "status": "pending",
-            "source_checksum": source_checksum,
-            "destination_checksum": None,
-        }
+            if file_id in self.state["files"]:
 
-        self.save()
+                raise CheckpointError(
+                    "File already registered."
+                )
+
+            if not source_checksum:
+
+                raise CheckpointError(
+                    "Source checksum required."
+                )
+
+            candidate = deepcopy(self.state)
+
+            candidate["files"][file_id] = {
+                "status": "pending",
+                "source_checksum": source_checksum,
+                "destination_checksum": None,
+                "source_reference": source_reference,
+                "publication_intent": None,
+                "registered_at": self.utc_now(),
+                "updated_at": self.utc_now(),
+                "recovery_count": 0,
+                "recovery_history": [],
+            }
+
+            self._persist(candidate)
 
     def transition(
         self,
@@ -177,64 +361,227 @@ class CheckpointStore:
         destination_checksum: str | None = None,
     ):
 
-        if file_id not in self.state["files"]:
+        with self._lock:
 
-            raise CheckpointError(
-                "File is not registered."
-            )
+            self._assert_writable()
 
-        record = self.state["files"][file_id]
-
-        current = record["status"]
-
-        if status not in self.ALLOWED_TRANSITIONS[current]:
-
-            raise CheckpointError(
-                f"Invalid transition: {current} -> {status}"
-            )
-
-        if status in {"validated", "published"}:
-
-            if not destination_checksum:
+            if file_id not in self.state["files"]:
 
                 raise CheckpointError(
-                    "Destination checksum required."
+                    "File is not registered."
                 )
 
-        if status == "published":
+            candidate = deepcopy(self.state)
+
+            record = candidate["files"][file_id]
+
+            current = record["status"]
+
+            if status not in self.ALLOWED_TRANSITIONS[current]:
+
+                raise CheckpointError(
+                    f"Invalid transition: {current} -> {status}"
+                )
+
+            if status in {"validated", "published"}:
+
+                if not destination_checksum:
+
+                    raise CheckpointError(
+                        "Destination checksum required."
+                    )
+
+            if status == "published":
+
+                if (
+                    record["destination_checksum"]
+                    != destination_checksum
+                ):
+
+                    raise CheckpointError(
+                        "Published checksum differs "
+                        "from validated checksum."
+                    )
+
+            if record.get("publication_intent"):
+
+                if status == "failed":
+
+                    raise CheckpointError(
+                        "Publication intent exists. "
+                        "Reconciliation is required."
+                    )
+
+                if (
+                    destination_checksum is not None
+                    and destination_checksum
+                    != record["destination_checksum"]
+                ):
+
+                    raise CheckpointError(
+                        "Cannot change prepared checksum."
+                    )
+
+            record["status"] = status
+
+            record["updated_at"] = self.utc_now()
+
+            if destination_checksum is not None:
+
+                record["destination_checksum"] = (
+                    destination_checksum
+                )
+
+            if status == "published":
+
+                record["published_at"] = self.utc_now()
+
+            self._persist(candidate)
+
+    def prepare_publication(
+        self,
+        file_id: str,
+        destination_reference: str,
+        expected_checksum: str,
+    ):
+
+        with self._lock:
+
+            self._assert_writable()
+
+            if file_id not in self.state["files"]:
+
+                raise CheckpointError(
+                    "File is not registered."
+                )
+
+            candidate = deepcopy(self.state)
+
+            record = candidate["files"][file_id]
+
+            if record["status"] != "validated":
+
+                raise CheckpointError(
+                    "Only validated files may be prepared."
+                )
+
+            if not destination_reference:
+
+                raise CheckpointError(
+                    "Destination reference required."
+                )
 
             if (
                 record["destination_checksum"]
-                != destination_checksum
+                != expected_checksum
             ):
 
                 raise CheckpointError(
-                    "Published checksum differs from validated checksum."
+                    "Publication checksum mismatch."
                 )
 
-        record["status"] = status
-
-        if destination_checksum is not None:
-
-            record["destination_checksum"] = (
-                destination_checksum
+            existing = record.get(
+                "publication_intent"
             )
 
-        self.save()
+            if existing is not None:
+
+                if (
+                    existing["destination_reference"]
+                    == destination_reference
+                    and existing["expected_checksum"]
+                    == expected_checksum
+                ):
+
+                    return
+
+                raise CheckpointError(
+                    "Conflicting publication intent."
+                )
+
+            record["publication_intent"] = {
+                "destination_reference": (
+                    destination_reference
+                ),
+                "expected_checksum": expected_checksum,
+                "prepared_at": self.utc_now(),
+            }
+
+            record["updated_at"] = self.utc_now()
+
+            self._persist(candidate)
+
+    def record_recovery(
+        self,
+        file_id: str,
+        action: str,
+        reason: str,
+    ):
+
+        with self._lock:
+
+            self._assert_writable()
+
+            if file_id not in self.state["files"]:
+
+                raise CheckpointError(
+                    "File is not registered."
+                )
+
+            candidate = deepcopy(self.state)
+
+            record = candidate["files"][file_id]
+
+            history = record.setdefault(
+                "recovery_history",
+                [],
+            )
+
+            history.append({
+                "timestamp": self.utc_now(),
+                "action": action,
+                "reason": reason,
+            })
+
+            record["recovery_count"] = (
+                record.get("recovery_count", 0) + 1
+            )
+
+            record["updated_at"] = self.utc_now()
+
+            self._persist(candidate)
 
     def get(self, file_id: str) -> dict:
 
-        return dict(self.state["files"][file_id])
+        with self._lock:
+
+            self._assert_writable()
+
+            return deepcopy(
+                self.state["files"][file_id]
+            )
+
+    def records(self) -> dict:
+
+        with self._lock:
+
+            self._assert_writable()
+
+            return deepcopy(self.state["files"])
 
     def summary(self) -> dict:
 
-        counts = {
-            status: 0
-            for status in self.ALLOWED_TRANSITIONS
-        }
+        with self._lock:
 
-        for record in self.state["files"].values():
+            self._assert_writable()
 
-            counts[record["status"]] += 1
+            counts = {
+                status: 0
+                for status in self.ALLOWED_TRANSITIONS
+            }
 
-        return counts
+            for record in self.state["files"].values():
+
+                counts[record["status"]] += 1
+
+            return counts

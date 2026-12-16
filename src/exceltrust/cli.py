@@ -151,6 +151,28 @@ def run(
         raise typer.Exit(code=2)
 
 
+@app.command()
+def recover(
+    config: Path = typer.Option(..., "--config"),
+    run_directory: Path = typer.Option(..., "--run-directory"),
+    apply: bool = typer.Option(False, "--apply", help="Reconcile verified existing publications."),
+):
+    """Inspect an interrupted local run; apply only verified reconciliation."""
+    try:
+        result = ExcelTrustPipeline(load_config(config)).recover(run_directory, apply=apply)
+    except Exception as exc:
+        console.print(f"[red]Recovery error: {type(exc).__name__}[/red]")
+        raise typer.Exit(code=1)
+    table = Table(title="ExcelTrust Recovery (apply)" if apply else "ExcelTrust Recovery (inspection)")
+    for heading in ("File ID", "Action", "Reason"):
+        table.add_column(heading)
+    for row in result["results"]:
+        table.add_row(row["file_id"], row["action"], row["reason"])
+    console.print(table)
+    if result["manual_review"] or result["pending_processing"]:
+        raise typer.Exit(code=2)
+
+
 def main():
 
     app()

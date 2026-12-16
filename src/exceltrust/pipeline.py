@@ -45,6 +45,8 @@ from exceltrust.orchestration.checkpoint import (
     CheckpointStore,
 )
 
+from exceltrust.orchestration.recovery import RecoveryManager
+
 from exceltrust.orchestration.monitoring import (
     PerformanceMonitor,
 )
@@ -304,6 +306,7 @@ class ExcelTrustPipeline:
                 checkpoint.register(
                     file_id,
                     source_checksum,
+                    source_reference=str(source.resolve()),
                 )
 
                 registered = True
@@ -455,6 +458,10 @@ class ExcelTrustPipeline:
                             output_name,
                         )
 
+                        checkpoint.prepare_publication(
+                            file_id, str(destination.resolve()), destination_checksum
+                        )
+
                         audit.record(
                             event_type="publication_prepared",
                             component="pipeline",
@@ -522,6 +529,8 @@ class ExcelTrustPipeline:
                     result["destination_checksum"] = destination_checksum
                 else:
                     try:
+                        if not registered:
+                            checkpoint.records()  # detect uncertain persistence
                         if registered:
                             current = checkpoint.get(file_id)["status"]
                             if current in {"running", "validated"}:
@@ -698,3 +707,82 @@ class ExcelTrustPipeline:
 
         return summary
 
+    def recover(self, run_directory: str | Path, *, apply: bool = False) -> dict:
+        """Inspect or reconcile an existing local run; never republish files.
+
+        Requires exclusive operator access to the run and trusted directories.
+        The original summary and reports remain historical evidence.
+        """
+        self._check_supported_configuration()
+        source_root = Path(self.config.source.local_path).resolve()
+        destination_root = (
+            source_root if self.config.destination.use_source_folder
+            else Path(self.config.destination.local_path).resolve()
+        )
+        run_root = Path(run_directory).absolute()
+        if run_root.is_symlink() or not run_root.is_dir():
+            raise PipelineError("Invalid recovery run directory.")
+        run_root = run_root.resolve()
+        if run_root.parent != destination_root:
+            raise PipelineError("Run directory is outside configured destination.")
+        evidence = run_root / "governance"
+        published = run_root / "values_only"
+        checkpoint_path = evidence / "checkpoint.json"
+        audit_path = evidence / "audit.jsonl"
+        for directory in (evidence, published):
+            if directory.is_symlink() or not directory.is_dir():
+                raise PipelineError("Invalid recovery directory.")
+        for path in (checkpoint_path, audit_path):
+            if path.is_symlink() or not path.is_file():
+                raise PipelineError("Missing or unsafe recovery evidence.")
+        with checkpoint_path.open(encoding="utf-8") as stream:
+            run_id = json.load(stream)["state"]["run_id"]
+        checkpoint = CheckpointStore(
+            checkpoint_path, run_id, self.config.configuration_hash()
+        )
+        audit = AuditTrail(audit_path, run_id=run_id, hash_chain=True)
+        manager = RecoveryManager()
+        results = []
+        for file_id, record in checkpoint.records().items():
+            action, reason = "manual_review", "Missing or unsafe recorded references."
+            source_ref = record.get("source_reference")
+            intent = record.get("publication_intent")
+            destination_ref = intent.get("destination_reference") if isinstance(intent, dict) else None
+            if isinstance(source_ref, str) and source_ref:
+                source = Path(source_ref)
+                destination = Path(destination_ref) if isinstance(destination_ref, str) and destination_ref else None
+                if (source.is_absolute() and not source.is_symlink()
+                    and source.resolve().is_relative_to(source_root)
+                    and (destination is None or (
+                        destination.is_absolute() and not destination.is_symlink()
+                        and destination.resolve().parent == published
+                        and destination.suffix.lower() == ".xlsx"
+                        and destination.resolve() != source.resolve()
+                    ))):
+                    decision = manager.assess(record, source, destination)
+                    action, reason = decision.action, decision.reason
+                    if apply and action == "reconcile":
+                        if os.name != "posix":
+                            action, reason = "manual_review", "Directory durability unavailable."
+                        else:
+                            # Sync existing bytes and directory before recording success.
+                            with destination.open("rb") as stream:
+                                os.fsync(stream.fileno())
+                            fd = os.open(published, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                            decision = manager.assess(record, source, destination)
+                            if decision.action != "reconcile":
+                                action, reason = decision.action, decision.reason
+                            else:
+                                audit.record(event_type="recovery_verified", component="recovery",
+                                    message="Existing publication verified for reconciliation.", file_id=file_id)
+                                checkpoint.record_recovery(file_id, "reconcile", reason)
+                                checkpoint.transition(file_id, "published", record["destination_checksum"])
+                                action = "reconciled"
+            results.append({"file_id": file_id, "action": action, "reason": reason})
+        return {"run_id": run_id, "applied": apply, "results": results,
+                "manual_review": sum(r["action"] == "manual_review" for r in results),
+                "pending_processing": sum(r["action"] == "process" for r in results)}
