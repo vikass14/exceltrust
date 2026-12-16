@@ -171,7 +171,9 @@ def main():
 
     results = []
 
-    rng = random.Random(args.seed)
+    # Seeded randomness is intentional for reproducible benchmarks.
+# This generator is not used for cryptographic operations.
+    rng = random.Random(args.seed)  # nosec B311
 
     print("\nEXCELTRUST BENCHMARKING")
     print("=" * 70)
