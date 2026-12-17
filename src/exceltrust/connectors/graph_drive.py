@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import fnmatch
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
+
+from exceltrust.connectors.remote_url import (
+    validate_remote_url,
+)
 
 import requests
 
@@ -26,6 +30,10 @@ from exceltrust.exceptions import (
     DownloadError,
     UploadError,
     SourceChangedError,
+    UnsafeRemoteURLError,
+    RemoteIdentityError,
+    RemotePublicationUncertainError,
+    RemoteVerificationError,
 )
 
 from exceltrust.governance.checksum import sha256_file
@@ -256,165 +264,107 @@ class GraphDriveConnector(BaseConnector):
             key=lambda item: item.name.lower(),
         )
 
-    def _stream_download(
-        self,
-        source: FileMetadata,
-        destination: Path,
-    ) -> None:
-
-        endpoint = (
-            self._item_endpoint(
-                source.drive_id,
-                source.remote_item_id,
-            )
-            + "/content"
-        )
-
-        maximum = (
-            self.security.max_file_size_mb
-            * 1024 * 1024
-        )
-
-        if source.size_bytes > maximum:
-            raise DownloadError(
-                "Remote file exceeds configured size limit."
-            )
-
-        response = self.client.request(
-            "GET",
-            endpoint,
-            expected_status=(200, 302),
-            stream=True,
-        )
-
+    def _stream_download(self, source: FileMetadata, destination: Path) -> None:
+        """Download into a new file, enforcing the expected byte count."""
+        if not source.drive_id or not source.remote_item_id:
+            raise RemoteIdentityError("Remote identity is incomplete.")
+        if destination.exists() or destination.is_symlink():
+            raise DownloadError("Download destination already exists.")
+        maximum = self.security.max_file_size_mb * 1024 * 1024
+        if not 0 < source.size_bytes <= maximum:
+            raise DownloadError("Remote file size is outside permitted limits.")
+        endpoint = self._item_endpoint(source.drive_id, source.remote_item_id) + "/content"
+        response = None
         created = False
-
         try:
-
+            response = self.client.request(
+                "GET", endpoint, expected_status=(200, 302), stream=True,
+            )
             if response.status_code == 302:
-
                 location = response.headers.get("Location")
-
+                response.close()
+                response = None
+                validate_remote_url(location)
+                # Use a separate session without ambient netrc credentials.
+                with requests.Session() as storage:
+                    storage.trust_env = False
+                    with storage.get(
+                        location, stream=True,
+                        timeout=self.client.network.timeout_seconds,
+                        allow_redirects=False, verify=True,
+                    ) as redirected:
+                        created = self._write_download(redirected, source, destination)
+            else:
+                created = self._write_download(response, source, destination)
+        except (DownloadError, UnsafeRemoteURLError, RemoteIdentityError):
+            if created:
+                destination.unlink(missing_ok=True)
+            raise
+        except Exception:
+            if created:
+                destination.unlink(missing_ok=True)
+            raise DownloadError("Remote file transfer failed.") from None
+        finally:
+            if response is not None:
                 response.close()
 
-                if not location:
-                    raise DownloadError(
-                        "Download location is missing."
-                    )
-
-                parsed = urlsplit(location)
-
-                if (
-                    parsed.scheme != "https"
-                    or not parsed.hostname
-                    or parsed.username
-                    or parsed.password
-                ):
-                    raise DownloadError(
-                        "Unsafe cloud download URL."
-                    )
-
-                # Do not forward the Graph bearer token.
-                response = requests.get(
-                    location,
-                    stream=True,
-                    timeout=self.client.network.timeout_seconds,
-                    allow_redirects=False,
-                )
-
-            if response.status_code != 200:
-                raise DownloadError(
-                    "Cloud download was unsuccessful."
-                )
-
-            total = 0
-
+    @staticmethod
+    def _write_download(response, source: FileMetadata, destination: Path) -> bool:
+        if response.status_code != 200:
+            raise DownloadError("Cloud download was unsuccessful.")
+        created = False
+        total = 0
+        try:
             with destination.open("xb") as file:
-
                 created = True
-
-                for chunk in response.iter_content(
-                    chunk_size=1024 * 1024
-                ):
-
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if not chunk:
                         continue
-
                     total += len(chunk)
-
-                    if total > maximum:
-                        raise DownloadError(
-                            "Download exceeded size limit."
-                        )
-
+                    if total > source.size_bytes:
+                        raise DownloadError("Download exceeded expected size.")
                     file.write(chunk)
-
             if total != source.size_bytes:
-                raise DownloadError(
-                    "Downloaded size differs from metadata."
-                )
-
+                raise DownloadError("Downloaded size differs from metadata.")
+            return True
         except Exception:
-
             if created:
                 destination.unlink(missing_ok=True)
-
             raise
 
-        finally:
-
-            response.close()
-
-    def download(
-        self,
-        source: FileMetadata,
-        destination: str | Path,
-    ) -> Path:
-
+    def download(self, source: FileMetadata, destination: str | Path) -> Path:
+        """Retrieve a source and verify its identity before and after transfer."""
         self._require_connection()
-
         destination = Path(destination)
-
         validate_filename(destination.name)
-
-        destination.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
+        if destination.exists() or destination.is_symlink():
+            raise DownloadError("Download destination already exists.")
+        if (source.drive_id != self.drive_id
+                or source.source_type != self.source_config.type
+                or not source.remote_item_id or not source.etag):
+            raise RemoteIdentityError("Source does not belong to this connector.")
+        destination.parent.mkdir(parents=True, exist_ok=True)
         if not self.verify_source(source):
-            raise SourceChangedError(
-                "Cloud source changed before download."
-            )
-
+            raise SourceChangedError("Cloud source could not be verified before download.")
         created = False
-
         try:
-
-            self._stream_download(
-                source,
-                destination,
-            )
-
+            self._stream_download(source, destination)
             created = True
-
+            checksum = sha256_file(destination)
+            if source.sha256 is not None and source.sha256 != checksum:
+                raise SourceChangedError("Downloaded content differs from known checksum.")
             if not self.verify_source(source):
-                raise SourceChangedError(
-                    "Cloud source changed during download."
-                )
-
-            source.sha256 = sha256_file(destination)
-
+                raise SourceChangedError("Cloud source could not be verified after download.")
+            source.sha256 = checksum
             return destination
-
-        except Exception:
-
+        except (DownloadError, SourceChangedError, RemoteIdentityError, UnsafeRemoteURLError):
             if created:
                 destination.unlink(missing_ok=True)
-
-            raise DownloadError(
-                "Cloud file retrieval failed."
-            ) from None
+            raise
+        except Exception:
+            if created:
+                destination.unlink(missing_ok=True)
+            raise DownloadError("Cloud file retrieval failed.") from None
 
     def create_output_folder(
         self,
@@ -450,246 +400,146 @@ class GraphDriveConnector(BaseConnector):
 
         folder_id = item["id"]
 
+        if not isinstance(folder_id, str) or not folder_id or not isinstance(item.get("folder"), dict):
+            raise ConnectorError("Output folder creation could not be verified.")
+
         self._output_folders.add(folder_id)
 
         return folder_id
 
     def upload(
-        self,
-        local_path: str | Path,
-        folder_id: str,
-        filename: str | None = None,
+        self, local_path: str | Path, folder_id: str,
+        filename: str | None = None, *, expected_checksum: str | None = None,
     ) -> FileMetadata:
+        """Publish without overwrite; verify remote bytes and version."""
+        import hashlib
+        import tempfile
 
         self._require_connection()
-
         if folder_id not in self._output_folders:
-            raise UploadError(
-                "Destination was not created by this connector."
-            )
-
+            raise UploadError("Destination was not created by this connector.")
         local_path = Path(local_path)
-
-        name = validate_filename(
-            filename or local_path.name
-        )
-
+        name = validate_filename(filename or local_path.name)
+        if local_path.is_symlink() or not local_path.is_file():
+            raise UploadError("Output must be a regular file.")
         size = local_path.stat().st_size
-
-        maximum = (
-            self.security.max_file_size_mb
-            * 1024 * 1024
-        )
-
-        if size <= 0 or size > maximum:
-            raise UploadError(
-                "Invalid output file size."
-            )
-
+        maximum = self.security.max_file_size_mb * 1024 * 1024
+        if not 0 < size <= maximum:
+            raise UploadError("Invalid output file size.")
         original_checksum = sha256_file(local_path)
-
+        if expected_checksum is not None and original_checksum != expected_checksum:
+            raise UploadError("Output differs from validated checksum.")
         endpoint = (
-            self._item_endpoint(
-                self.output_drive_id,
-                folder_id,
-            )
+            self._item_endpoint(self.output_drive_id, folder_id)
             + f":/{encode(name)}:/createUploadSession"
         )
-
         with self.client.request(
-            "POST",
-            endpoint,
-            expected_status=(200, 201),
-            json={
-                "item": {
-                    "@microsoft.graph.conflictBehavior": "fail",
-                    "name": name,
-                }
-            },
+            "POST", endpoint, expected_status=(200, 201),
+            json={"item": {"@microsoft.graph.conflictBehavior": "fail", "name": name}},
         ) as response:
-
-            upload_url = response.json()["uploadUrl"]
-
-        parsed = urlsplit(upload_url)
-
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-        ):
-            raise UploadError(
-                "Unsafe upload session URL."
-            )
+            upload_url = validate_remote_url(response.json()["uploadUrl"])
 
         offset = 0
         item = None
-
-        try:
-
-            with local_path.open("rb") as file:
-
-                while offset < size:
-
-                    chunk = file.read(
-                        self.client.network.upload_chunk_size
-                    )
-
-                    if not chunk:
-                        raise UploadError(
-                            "Output changed during upload."
-                        )
-
-                    end = offset + len(chunk) - 1
-
-                    # The upload URL is preauthenticated.
-                    # Never attach the Graph access token.
-                    with requests.put(
-                        upload_url,
-                        data=chunk,
-                        headers={
-                            "Content-Length": str(len(chunk)),
-                            "Content-Range": (
-                                f"bytes {offset}-{end}/{size}"
-                            ),
-                        },
-                        timeout=(
-                            self.client.network.timeout_seconds
-                        ),
-                        allow_redirects=False,
-                    ) as response:
-
-                        if response.status_code in (200, 201):
-
-                            if end + 1 != size:
-                                raise UploadError(
-                                    "Unexpected upload completion."
-                                )
-
-                            item = response.json()
-
-                        elif response.status_code == 202:
-
-                            ranges = response.json().get(
-                                "nextExpectedRanges", []
-                            )
-
-                            if (
-                                end + 1 >= size
-                                or not ranges
-                                or ranges[0].split("-")[0]
-                                != str(end + 1)
-                            ):
-                                raise UploadError(
-                                    "Unexpected upload offset."
-                                )
-
-                        else:
-
-                            raise UploadError(
-                                "Cloud upload failed."
-                            )
-
-                    offset = end + 1
-
-            if item is None:
-                raise UploadError(
-                    "Upload completion was not confirmed."
-                )
-
-            if sha256_file(local_path) != original_checksum:
-                raise UploadError(
-                    "Local output changed during upload."
-                )
-
-            metadata = self._metadata(
-                item,
-                self.output_drive_id,
-            )
-
-            if metadata.size_bytes != size:
-                raise UploadError(
-                    "Uploaded size verification failed."
-                )
-
-            # Verify uploaded content by downloading it
-            # into a separate temporary directory.
-            import tempfile
-
-            with tempfile.TemporaryDirectory() as directory:
-
-                verification_path = (
-                    Path(directory) / name
-                )
-
-                self._stream_download(
-                    metadata,
-                    verification_path,
-                )
-
-                remote_checksum = sha256_file(
-                    verification_path
-                )
-
-                if remote_checksum != original_checksum:
-                    raise UploadError(
-                        "Uploaded checksum verification failed."
-                    )
-
-            metadata.sha256 = remote_checksum
-
-            return metadata
-
-        except Exception:
-
-            # Cancel an unfinished session where possible.
-            if item is None:
-
+        completion_possible = False
+        confirmed = False
+        digest = hashlib.sha256()
+        with requests.Session() as storage:
+            storage.trust_env = False
+            try:
+                with local_path.open("rb") as file:
+                    while offset < size:
+                        chunk = file.read(min(self.client.network.upload_chunk_size, size - offset))
+                        if not chunk:
+                            raise UploadError("Output changed during upload.")
+                        end = offset + len(chunk) - 1
+                        digest.update(chunk)
+                        if end + 1 == size:
+                            if file.read(1) or digest.hexdigest() != original_checksum:
+                                raise UploadError("Output changed before final upload chunk.")
+                            completion_possible = True
+                        with storage.put(
+                            upload_url, data=chunk,
+                            headers={"Content-Length": str(len(chunk)),
+                                     "Content-Range": f"bytes {offset}-{end}/{size}"},
+                            timeout=self.client.network.timeout_seconds,
+                            allow_redirects=False, verify=True,
+                        ) as response:
+                            if response.status_code in (200, 201):
+                                completion_possible = True
+                                if end + 1 != size:
+                                    raise RemotePublicationUncertainError("Unexpected early upload completion.")
+                                confirmed = True
+                                item = response.json()
+                            elif response.status_code == 202:
+                                ranges = response.json().get("nextExpectedRanges", [])
+                                if (end + 1 >= size or not isinstance(ranges, list)
+                                        or not ranges or not isinstance(ranges[0], str)
+                                        or ranges[0].split("-")[0] != str(end + 1)):
+                                    raise UploadError("Unexpected upload offset.")
+                            else:
+                                raise UploadError("Cloud upload failed.")
+                        offset = end + 1
+                if not confirmed or not isinstance(item, dict):
+                    raise RemotePublicationUncertainError("Upload completion was not confirmed.")
+                if sha256_file(local_path) != original_checksum:
+                    raise RemoteVerificationError("Local output changed during upload.")
+                metadata = self._metadata(item, self.output_drive_id)
+                if (metadata.name != name or metadata.size_bytes != size
+                        or not self._verify_remote_item(metadata, folder_id)):
+                    raise RemoteVerificationError("Uploaded identity verification failed.")
+                with tempfile.TemporaryDirectory() as directory:
+                    verification_path = Path(directory) / name
+                    self._stream_download(metadata, verification_path)
+                    remote_checksum = sha256_file(verification_path)
+                if (remote_checksum != original_checksum
+                        or not self._verify_remote_item(metadata, folder_id)):
+                    raise RemoteVerificationError("Uploaded content or version verification failed.")
+                metadata.sha256 = remote_checksum
+                return metadata
+            except Exception:
+                if confirmed:
+                    raise RemoteVerificationError(
+                        "Remote publication reported success but verification failed; inspect destination."
+                    ) from None
+                if completion_possible:
+                    raise RemotePublicationUncertainError(
+                        "Remote publication may have occurred; inspect destination before retrying."
+                    ) from None
                 try:
-
-                    with requests.delete(
-                        upload_url,
-                        timeout=30,
-                        allow_redirects=False,
-                    ):
+                    with storage.delete(upload_url, timeout=30, allow_redirects=False, verify=True):
                         pass
-
                 except requests.RequestException:
                     pass
+                raise UploadError("Cloud upload failed before final chunk.") from None
 
-            raise UploadError(
-                "Cloud publication or verification failed. "
-                "Inspect the destination before retrying."
-            ) from None
-
-    def verify_source(
-        self,
-        source: FileMetadata,
-    ) -> bool:
-
-        if not (
-            source.drive_id
-            and source.remote_item_id
-            and source.etag
-        ):
+    def _verify_remote_item(self, source: FileMetadata, folder_id: str) -> bool:
+        if not (source.drive_id and source.remote_item_id and source.etag):
             return False
-
         try:
-
             current = self.client.get_json(
-                self._item_endpoint(
-                    source.drive_id,
-                    source.remote_item_id,
-                )
+                self._item_endpoint(source.drive_id, source.remote_item_id)
             )
-
+            parent = current.get("parentReference")
             return (
-                current.get("eTag") == source.etag
+                isinstance(parent, dict)
+                and current.get("id") == source.remote_item_id
+                and current.get("name") == source.name
+                and current.get("eTag") == source.etag
                 and current.get("size") == source.size_bytes
+                and isinstance(current.get("file"), dict)
+                and "remoteItem" not in current
+                and parent.get("driveId") == source.drive_id
+                and parent.get("id") == folder_id
             )
-
         except ConnectorError:
             return False
+
+    def verify_source(self, source: FileMetadata) -> bool:
+        if (source.drive_id != self.drive_id
+                or source.source_type != self.source_config.type):
+            return False
+        return self._verify_remote_item(source, self.folder_id)
 
     def close(self) -> None:
 

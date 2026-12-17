@@ -576,6 +576,7 @@ def test_sharepoint_discovery(
     assert files[0].etag == "version-001"
 
 
+
 def test_sharepoint_source_verification(
     sharepoint_connector,
 ):
@@ -586,6 +587,10 @@ def test_sharepoint_source_verification(
         "size": 100,
         "eTag": "version-001",
         "file": {},
+        "parentReference": {
+            "driveId": sharepoint_connector.drive_id,
+            "id": sharepoint_connector.folder_id,
+        },
     }
 
     sharepoint_connector.client.paginate.return_value = [
@@ -599,6 +604,47 @@ def test_sharepoint_source_verification(
     )
 
     assert sharepoint_connector.verify_source(source)
+
+    # Verify that a changed remote version is rejected.
+    changed_item = {
+        **item,
+        "eTag": "version-002",
+    }
+
+    sharepoint_connector.client.get_json.return_value = (
+        changed_item
+    )
+
+    assert not sharepoint_connector.verify_source(source)
+
+    # Verify that a moved file is rejected.
+    moved_item = {
+        **item,
+        "parentReference": {
+            "driveId": sharepoint_connector.drive_id,
+            "id": "different-folder",
+        },
+    }
+
+    sharepoint_connector.client.get_json.return_value = (
+        moved_item
+    )
+
+    assert not sharepoint_connector.verify_source(source)
+
+    # Verify that missing parent metadata is rejected.
+    incomplete_item = {
+        key: value
+        for key, value in item.items()
+        if key != "parentReference"
+    }
+
+    sharepoint_connector.client.get_json.return_value = (
+        incomplete_item
+    )
+
+    assert not sharepoint_connector.verify_source(source)
+
 
 
 def test_sharepoint_changed_etag(
