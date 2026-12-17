@@ -11,7 +11,9 @@ from pathlib import Path
 
 from exceltrust.exceptions import RetentionError
 from exceltrust.governance.security import validate_filename
-
+from exceltrust.governance.orphaned_workspaces import (
+    WorkspaceLease,
+)
 
 WORKSPACE_DIRECTORIES = frozenset({
     "downloads",
@@ -92,6 +94,7 @@ def verify_private_directory(path: Path) -> None:
             )
 
 
+
 # ============================================================
 # TEMPORARY WORKSPACE
 # ============================================================
@@ -137,6 +140,9 @@ class TemporaryWorkspace:
         self._directory_identities: dict[
             str, tuple[int, int]
         ] = {}
+
+        # Workspace lease for orphan management.
+        self._lease: WorkspaceLease | None = None
 
     # --------------------------------------------------------
     # ROOT INITIALISATION
@@ -265,6 +271,17 @@ class TemporaryWorkspace:
 
             verify_private_directory(self.path)
 
+            # Acquire once, before exposing the workspace for use.
+            if os.name == "posix":
+                self._lease = WorkspaceLease(self.path)
+                self._lease.acquire(
+                    run_id=self.run_id,
+                    retained=(
+                        not self.cleanup_enabled
+                        or self.retain_on_failure
+                    ),
+                )
+
             for name in sorted(WORKSPACE_DIRECTORIES):
 
                 directory = self.path / name
@@ -387,16 +404,23 @@ class TemporaryWorkspace:
 
         return candidate
 
+    def _release_lease(self) -> None:
+        """Release the workspace lease once, if present."""
+        lease = self._lease
+        self._lease = None
+        if lease is not None:
+            lease.release()
+
     # --------------------------------------------------------
     # CLEANUP
     # --------------------------------------------------------
 
     def cleanup(self) -> None:
 
-        if self.path is None:
-            return
-
         try:
+
+            if self.path is None:
+                return
 
             reject_symbolic_links(self.path)
 
@@ -431,15 +455,20 @@ class TemporaryWorkspace:
                     "Workspace cleanup could not be verified."
                 )
 
-        except OSError:
+
+        except OSError as error:
 
             raise RetentionError(
-                "Unable to remove temporary workspace."
+                "Unable to remove temporary workspace. "
+                f"Error type: {type(error).__name__}. "
+                f"Error code: {error.errno}."
             ) from None
 
-        finally:
 
+        finally:
             self._active = False
+            self._release_lease()
+
 
     # --------------------------------------------------------
     # CONTEXT EXIT
@@ -455,12 +484,14 @@ class TemporaryWorkspace:
         try:
 
             if not self.cleanup_enabled:
+
                 return False
 
             if (
                 exc_type is not None
                 and self.retain_on_failure
             ):
+
                 return False
 
             self.cleanup()
@@ -468,5 +499,7 @@ class TemporaryWorkspace:
         finally:
 
             self._active = False
+
+            self._release_lease()
 
         return False
