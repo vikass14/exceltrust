@@ -1,4 +1,3 @@
-
 """Cloud preview execution and failure-injection tests."""
 
 from unittest.mock import Mock
@@ -118,7 +117,7 @@ def mock_preflight(monkeypatch):
 def mock_disk_capacity(monkeypatch):
 
     monkeypatch.setattr(
-        "exceltrust.orchestration.cloud_execution."
+        "exceltrust.orchestration.storage_capacity."
         "shutil.disk_usage",
         Mock(
             return_value=Mock(
@@ -556,7 +555,7 @@ def test_insufficient_disk_capacity(
 ):
 
     monkeypatch.setattr(
-        "exceltrust.orchestration.cloud_execution."
+        "exceltrust.orchestration.storage_capacity."
         "shutil.disk_usage",
         Mock(
             return_value=Mock(free=1024)
@@ -675,3 +674,66 @@ def test_onedrive_preview(
     assert summary["source_type"] == "onedrive"
 
     assert summary["published_files"] == 0
+
+
+# Capacity and workspace lifecycle integration
+
+def test_capacity_assessments_reported(executor):
+    result = executor.run()["results"][0]
+    assessments = result["capacity_assessments"]
+    assert [a["phase"] for a in assessments] == ["before_download", "before_processing"]
+    assert all(a["passed"] for a in assessments)
+    assert result["workspace_cleanup"] == "verified"
+
+
+def test_capacity_depletion_after_download(executor, connector, config, monkeypatch):
+    monkeypatch.setattr(shutil, "disk_usage", Mock(side_effect=[
+        Mock(free=10 * 1024**3), Mock(free=1024),
+    ]))
+    process = Mock()
+    monkeypatch.setattr(executor.processor, "process", process)
+    result = executor.run()["results"][0]
+    connector.download.assert_called_once()
+    process.assert_not_called()
+    assert result["error_type"] == "StorageCapacityError"
+    assert result["failure_stage"] == "before_processing"
+    assert not result["capacity_assessments"][1]["passed"]
+    assert_workspace_clean(config)
+
+
+def test_invalid_zip_blocked_before_processing(executor, connector, metadata, config, monkeypatch):
+    def download(source, destination):
+        destination.write_bytes(b"X" * metadata.size_bytes)
+        source.sha256 = sha256_file(destination)
+    connector.download.side_effect = download
+    process = Mock()
+    monkeypatch.setattr(executor.processor, "process", process)
+    result = executor.run()["results"][0]
+    assert result["error_type"] == "WorkbookExpansionError"
+    assert result["failure_stage"] == "before_processing"
+    process.assert_not_called()
+    assert_workspace_clean(config)
+
+
+def test_cleanup_failure_stops_run(executor, connector, metadata, monkeypatch):
+    from exceltrust.governance.retention import TemporaryWorkspace
+    from exceltrust.exceptions import RetentionError
+    connector.list_files.return_value = [metadata, metadata.model_copy(update={
+        "name": "second.xlsx", "remote_item_id": "second-item",
+    })]
+    original_cleanup = TemporaryWorkspace.cleanup
+    def cleanup_then_fail(self):
+        original_cleanup(self)
+        raise RetentionError("SYNTHETIC_PRIVATE_PATH")
+    monkeypatch.setattr(TemporaryWorkspace, "cleanup", cleanup_then_fail)
+    summary = executor.run()
+    assert not summary["passed"]
+    assert summary["failed_files"] == 1
+    assert summary["unprocessed_files"] == 1
+    assert summary["validated_files"] == 0
+    assert summary["results"][0]["workspace_cleanup"] == "not_verified"
+    assert summary["results"][0]["failure_stage"] == "workspace_cleanup"
+    assert "SYNTHETIC_PRIVATE_PATH" not in str(summary)
+    connector.download.assert_called_once()
+    connector.close.assert_called_once()
+    connector.upload.assert_not_called()

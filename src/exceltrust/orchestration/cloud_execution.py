@@ -1,9 +1,6 @@
-
 """Read-only cloud workbook processing and validation."""
 
 from __future__ import annotations
-
-import shutil
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,7 +40,9 @@ from exceltrust.orchestration.workbook_processor import (
 )
 
 
-MIB = 1024 * 1024
+from exceltrust.orchestration.storage_capacity import (
+    StorageCapacityManager,
+)
 
 
 # ============================================================
@@ -130,6 +129,7 @@ class CloudPreviewExecutor:
     ):
 
         self.config = config
+        self.capacity = StorageCapacityManager(security=config.security)
 
         self.runtime = ConnectorRuntime(
             config,
@@ -195,48 +195,9 @@ class CloudPreviewExecutor:
         return root
 
     @staticmethod
-    def _check_capacity(
-        workspace: TemporaryWorkspace,
-        source: FileMetadata,
-    ) -> None:
-
-        available = shutil.disk_usage(
-            workspace.directory("downloads")
-        ).free
-
-        required = max(
-            512 * MIB,
-            source.size_bytes * 4,
-        )
-
-        if available < required:
-
-            raise PipelineError(
-                "Insufficient temporary staging capacity."
-            )
-
-    def _process_source(
-        self,
-        source: FileMetadata,
-        workspace: TemporaryWorkspace,
-    ) -> dict:
-
-        # Use generated staging names rather than
-        # exposing remote workbook names in the summary.
-
+    def _new_result(source: FileMetadata) -> dict:
         processing_id = uuid4().hex
-
-        snapshot = workspace.file_path(
-            "downloads",
-            f"{processing_id}.xlsx",
-        )
-
-        candidate = workspace.file_path(
-            "processed",
-            f"{processing_id}_values_only.xlsx",
-        )
-
-        result = {
+        return {
             "processing_id": processing_id,
             "status": "failed",
             "source_checksum": None,
@@ -246,18 +207,44 @@ class CloudPreviewExecutor:
             "validation_checks": [],
             "publication_state": "not_attempted",
             "error_type": None,
+            "capacity_assessments": [],
+            "workspace_cleanup": "not_verified",
+            "failure_stage": None,
         }
 
+    def _process_source(
+        self,
+        source: FileMetadata,
+        workspace: TemporaryWorkspace,
+    ) -> dict:
+
+        result = self._new_result(source)
+        processing_id = result["processing_id"]
+
+        stage = "workspace_access"
         try:
+            snapshot = workspace.file_path(
+                "downloads",
+                f"{processing_id}.xlsx",
+            )
+
+            candidate = workspace.file_path(
+                "processed",
+                f"{processing_id}_values_only.xlsx",
+            )
+
 
             # --------------------------------------------
             # 1. Check source and staging capacity
             # --------------------------------------------
 
-            self._check_capacity(
-                workspace,
-                source,
+            stage = "before_download"
+            assessment = self.capacity.assess_before_download(
+                workspace.directory("downloads"), source.size_bytes
             )
+            result["capacity_assessments"].append(assessment.to_dict())
+            assessment.require()
+            stage = "source_verification"
 
             self.runtime.verify_source(source)
 
@@ -265,6 +252,7 @@ class CloudPreviewExecutor:
             # 2. Download into temporary storage
             # --------------------------------------------
 
+            stage = "download"
             self.runtime.connector.download(
                 source,
                 snapshot,
@@ -307,6 +295,13 @@ class CloudPreviewExecutor:
             # 3. Transform and validate
             # --------------------------------------------
 
+            stage = "before_processing"
+            assessment = self.capacity.assess_before_processing(
+                workspace.directory("processed"), snapshot
+            )
+            result["capacity_assessments"].append(assessment.to_dict())
+            assessment.require()
+            stage = "processing"
             outcome = self.processor.process(
                 source=snapshot,
                 destination=candidate,
@@ -343,6 +338,7 @@ class CloudPreviewExecutor:
             # 4. Verify candidate and original source
             # --------------------------------------------
 
+            stage = "final_verification"
             self.processor.verify_candidate(
                 outcome
             )
@@ -359,6 +355,7 @@ class CloudPreviewExecutor:
             # workbook contents, URLs or credentials.
 
             result["status"] = "failed"
+            result["failure_stage"] = stage
 
             result["error_type"] = (
                 type(exc).__name__
@@ -399,20 +396,28 @@ class CloudPreviewExecutor:
                 # Isolate each workbook and clean it
                 # before processing the next workbook.
 
-                with TemporaryWorkspace(
-                    root=root,
-                    run_id=run_id,
-                    cleanup=True,
-                    retain_on_failure=False,
-                ) as workspace:
-
-                    result = self._process_source(
-                        source,
-                        workspace,
-                    )
-
-                # Count a result only after workspace
-                # cleanup has completed successfully.
+                result = None
+                workspace_failure = False
+                try:
+                    with TemporaryWorkspace(
+                        root=root,
+                        run_id=run_id,
+                        cleanup=True,
+                        retain_on_failure=False,
+                    ) as workspace:
+                        result = self._process_source(source, workspace)
+                    result["workspace_cleanup"] = "verified"
+                except Exception as exc:
+                    workspace_failure = True
+                    stage = "workspace_cleanup" if result is not None else "workspace_initialisation"
+                    if result is None:
+                        result = self._new_result(source)
+                    result["prior_status"] = result["status"]
+                    result["prior_error_type"] = result["error_type"]
+                    result["status"] = "failed"
+                    result["failure_stage"] = stage
+                    result["error_type"] = type(exc).__name__
+                    result["workspace_cleanup"] = "not_verified"
 
                 summary.results.append(result)
 
@@ -429,6 +434,9 @@ class CloudPreviewExecutor:
                 else:
 
                     summary.failed_files += 1
+
+                if workspace_failure:
+                    break
 
                 if (
                     status != "validated"
