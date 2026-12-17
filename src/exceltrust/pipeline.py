@@ -14,7 +14,9 @@ from exceltrust.orchestration.workbook_processor import (
     WorkbookProcessor,
 )
 from exceltrust.exceptions import PipelineError
-
+from exceltrust.orchestration.cloud_execution import (
+    CloudPreviewExecutor,
+)
 from exceltrust.governance.checksum import sha256_file
 from exceltrust.governance.audit import AuditTrail
 from exceltrust.reporting.manager import ReportingManager
@@ -128,7 +130,14 @@ class ExcelTrustPipeline:
 
             raise PipelineError(
                 "This integration supports .xlsx files only."
-            )
+           )
+    def preview_cloud(self) -> dict:
+        """Execute read-only cloud workbook processing."""
+        executor = CloudPreviewExecutor(
+        self.config,
+        processor=self.workbook_processor,
+    )
+        return executor.run()
     def discover_sources(self) -> list[FileMetadata]:
         """Discover sources through the configured storage provider."""
         runtime = ConnectorRuntime(self.config)

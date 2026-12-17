@@ -295,6 +295,86 @@ def recover(
         raise typer.Exit(code=2)
 
 
+@app.command("preview-cloud")
+def preview_cloud(
+    config: Path = typer.Option(
+        ...,
+        "--config",
+        help="Path to the cloud configuration file.",
+    ),
+):
+
+    """Process cloud workbooks without publishing outputs."""
+
+    try:
+
+        settings = load_config(config)
+
+        pipeline = ExcelTrustPipeline(
+            settings
+        )
+
+        summary = pipeline.preview_cloud()
+
+    except Exception as exc:
+
+        console.print(
+            "[red]Cloud preview failed: "
+            f"{type(exc).__name__}[/red]"
+        )
+
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title="ExcelTrust Cloud Preview"
+    )
+
+    table.add_column("Metric")
+    table.add_column("Value")
+
+    metrics = (
+        ("Run ID", "run_id"),
+        ("Source provider", "source_type"),
+        ("Discovered files", "discovered_files"),
+        ("Validated files", "validated_files"),
+        ("Rejected files", "rejected_files"),
+        ("Failed files", "failed_files"),
+        ("Unprocessed files", "unprocessed_files"),
+        ("Published files", "published_files"),
+    )
+
+    for label, key in metrics:
+
+        table.add_row(
+            label,
+            str(summary[key]),
+        )
+
+    console.print(table)
+
+    console.print(
+        "Configuration hash:",
+        summary["configuration_hash"],
+    )
+
+    console.print(
+        "[yellow]Preview only. "
+        "Remote publication is disabled.[/yellow]"
+    )
+
+    if not summary["passed"]:
+
+        console.print(
+            "[red]Cloud preview did not fully pass.[/red]"
+        )
+
+        raise typer.Exit(code=2)
+
+    console.print(
+        "[green]All discovered workbooks "
+        "passed preview validation.[/green]"
+    )
+
 def main():
 
     app()
