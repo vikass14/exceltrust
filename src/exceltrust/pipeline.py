@@ -10,7 +10,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from exceltrust.config import PipelineConfig
-
+from exceltrust.orchestration.workbook_processor import (
+    WorkbookProcessor,
+)
 from exceltrust.exceptions import PipelineError
 
 from exceltrust.governance.checksum import sha256_file
@@ -61,6 +63,7 @@ class ExcelTrustPipeline:
     def __init__(self, config: PipelineConfig):
 
         self.config = config
+        self.workbook_processor = WorkbookProcessor(config)
 
         self.run_id = str(uuid4())
 
