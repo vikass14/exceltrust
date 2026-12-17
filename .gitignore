@@ -248,3 +248,9 @@ __pycache__/
 # Generated demonstration workbooks
 /synthetic_data/connector_demo_*.xlsx
 /synthetic_data/integrity_demo.xlsx
+# Generated Python distribution artifacts
+/dist/
+/build/
+*.egg-info/
+*.whl
+/exceltrust-*.tar.gz
