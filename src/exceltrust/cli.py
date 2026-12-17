@@ -11,7 +11,9 @@ from rich.table import Table
 from exceltrust.config import load_config
 
 from exceltrust.pipeline import ExcelTrustPipeline
-
+from exceltrust.validation.preflight import (
+    CloudPreflightValidator,
+)
 app = typer.Typer(
     name="exceltrust",
     help="Validation-gated spreadsheet engineering.",
@@ -19,6 +21,126 @@ app = typer.Typer(
 )
 
 console = Console()
+
+@app.command()
+def preflight(
+    config: Path = typer.Option(
+        ...,
+        "--config",
+        help="Path to the cloud configuration file.",
+    ),
+    remote: bool = typer.Option(
+        False,
+        "--remote",
+        help="Check remote folder access and file discovery.",
+    ),
+):
+
+    """Validate cloud readiness without remote writes."""
+
+    try:
+
+        settings = load_config(config)
+
+        validator = CloudPreflightValidator(
+            settings
+        )
+
+        result = validator.run(
+            check_remote=remote
+        )
+
+    except Exception as exc:
+
+        console.print(
+            "[red]Preflight error: "
+            f"{type(exc).__name__}[/red]"
+        )
+
+        raise typer.Exit(code=1)
+
+    table = Table(
+        title="ExcelTrust Cloud Preflight"
+    )
+
+    table.add_column("Check")
+    table.add_column("Status")
+    table.add_column("Description")
+
+    styles = {
+        "passed": "green",
+        "failed": "red",
+        "warning": "yellow",
+        "skipped": "dim",
+    }
+
+    for check in result.checks:
+
+        style = styles.get(
+            check.status,
+            "white",
+        )
+
+        table.add_row(
+            check.name,
+            f"[{style}]{check.status.upper()}[/{style}]",
+            check.message,
+        )
+
+    console.print(table)
+
+    console.print(
+        "Configuration hash:",
+        result.configuration_hash,
+    )
+
+    console.print(
+        "Remote checks completed:",
+        result.remote_checked,
+    )
+
+    console.print(
+        "Discovered files:",
+        result.discovered_files,
+    )
+
+    console.print(
+        "Total source size (MiB):",
+        round(
+            result.total_source_bytes
+            / (1024 * 1024),
+            2,
+        ),
+    )
+
+    console.print(
+        "Write permission verified:",
+        result.write_permission_verified,
+    )
+
+    if not result.passed:
+
+        console.print(
+            "[red]Preflight failed.[/red]"
+        )
+
+        raise typer.Exit(code=1)
+
+    if result.remote_checked:
+
+        console.print(
+            "[green]Read-only remote preflight passed.[/green]"
+        )
+
+    else:
+
+        console.print(
+            "[green]Static preflight passed.[/green]"
+        )
+
+        console.print(
+            "[yellow]Remote access remains unverified.[/yellow]"
+        )
 
 
 @app.command()

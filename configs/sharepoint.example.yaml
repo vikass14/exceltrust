@@ -1,17 +1,23 @@
+
 project_name: ExcelTrust SharePoint
 configuration_version: "1.0"
 
 source:
   type: sharepoint
+
   site_hostname: example.sharepoint.com
   site_path: /sites/ExampleSite
   document_library: Documents
   folder_path: Incoming
+
   recursive: false
 
   extensions:
     - .xlsx
-    - .xlsm
+
+  exclude_patterns:
+    - "~$*"
+    - "*_values_only.*"
 
 destination:
   type: sharepoint
@@ -22,31 +28,72 @@ destination:
   overwrite: false
 
 processing:
-  engine: auto
+  engine: openpyxl
   values_only: true
-  recalculate_formulas: true
-  allow_cached_formula_values: false
+
+  recalculate_formulas: false
+  allow_cached_formula_values: true
+
+  unhide_sheets: false
+  unhide_rows: false
+  unhide_columns: false
+  remove_freeze_panes: false
+
   preserve_formatting: true
+  preserve_macros: false
   fail_on_protected_sheets: true
+  allow_external_links: false
+
   max_workers: 1
+  timeout_seconds: 600
 
 validation:
   checksum: true
   verify_source_unchanged: true
   verify_upload: true
+  verify_sheet_count: true
+  verify_sheet_names: true
+  verify_cell_values: true
   verify_formula_removal: true
+  verify_data_types: true
   detect_data_loss: true
+  verify_formatting: true
+  fail_on_excel_errors: true
+  fail_on_validation_error: true
 
 governance:
   audit: true
   provenance: true
   lineage: true
   hash_chain_audit: true
+  record_software_versions: true
+  record_configuration_hash: true
+  include_cell_values_in_logs: false
 
 security:
   disable_macros: true
   disable_external_links: true
   cleanup_temporary_files: true
+  retain_failed_files: false
+  redact_sensitive_logs: true
+
+  max_file_size_mb: 250
+  max_uncompressed_size_mb: 1024
+  max_zip_compression_ratio: 1000
+
+network:
+  timeout_seconds: 120
+  max_retries: 5
+  retry_min_seconds: 1
+  retry_max_seconds: 60
+  upload_chunk_size: 5242880
+
+orchestration:
+  failure_policy: quarantine
+  checkpoints: true
+  resume_interrupted_runs: true
+  skip_duplicate_content: false
+  working_directory: .exceltrust
 
 reporting:
   formats:
