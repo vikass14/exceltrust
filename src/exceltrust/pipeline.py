@@ -28,7 +28,11 @@ from exceltrust.models import (
     SourceType,
     Severity,
 )
+from exceltrust.orchestration.connector_runtime import (
+    ConnectorRuntime,
+)
 
+from exceltrust.models import FileMetadata
 from exceltrust.validation.integrity import (
     assert_file_integrity,
 )
@@ -122,7 +126,11 @@ class ExcelTrustPipeline:
             raise PipelineError(
                 "This integration supports .xlsx files only."
             )
-
+    def discover_sources(self) -> list[FileMetadata]:
+        """Discover sources through the configured storage provider."""
+        runtime = ConnectorRuntime(self.config)
+        with runtime.session():
+            return runtime.discover()
     def discover(self) -> list[Path]:
 
         root = Path(
