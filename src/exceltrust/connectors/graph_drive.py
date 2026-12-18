@@ -18,12 +18,14 @@ from exceltrust.config import (
     SecurityConfig,
 )
 
-from exceltrust.connectors.base import (
-    BaseConnector,
-    generate_output_folder_name,
-)
+from exceltrust.connectors.base import BaseConnector
 
 from exceltrust.connectors.graph_client import GraphClient
+from exceltrust.connectors.remote_folders import (
+    RemoteFolderIdentity,
+    RemoteFolderManager,
+    plan_output_folder_name,
+)
 
 from exceltrust.exceptions import (
     ConnectorError,
@@ -70,7 +72,7 @@ class GraphDriveConnector(BaseConnector):
         self.output_parent_id = None
 
         self._connected = False
-        self._output_folders: set[str] = set()
+        self._folder_manager: RemoteFolderManager | None = None
 
     def _require_connection(self) -> None:
 
@@ -366,46 +368,37 @@ class GraphDriveConnector(BaseConnector):
                 destination.unlink(missing_ok=True)
             raise DownloadError("Cloud file retrieval failed.") from None
 
+    def _get_folder_manager(self) -> RemoteFolderManager:
+        self._require_connection()
+        if self._folder_manager is None:
+            self._folder_manager = RemoteFolderManager(
+                self.client, self.output_drive_id, self.output_parent_id,
+                self.drive_id, self.folder_id,
+            )
+        elif (
+            self._folder_manager.drive_id != self.output_drive_id
+            or self._folder_manager.parent_id != self.output_parent_id
+            or self._folder_manager.source_drive_id != self.drive_id
+            or self._folder_manager.source_folder_id != self.folder_id
+        ):
+            raise ConnectorError("Cloud destination changed during the session.")
+        return self._folder_manager
+
     def create_output_folder(
         self,
         prefix: str = "EXCELTRUST_OUTPUT",
     ) -> str:
+        """Create a unique, independently verified output root."""
+        name = plan_output_folder_name(prefix)
+        return self._get_folder_manager().create_root(name).item_id
 
-        self._require_connection()
+    def create_output_subfolder(self, parent_id: str, name: str) -> str:
+        """Create a child only beneath a verified session-owned folder."""
+        return self._get_folder_manager().create_subfolder(parent_id, name).item_id
 
-        name = generate_output_folder_name(
-            validate_filename(prefix)
-        )
-
-        endpoint = (
-            self._item_endpoint(
-                self.output_drive_id,
-                self.output_parent_id,
-            )
-            + "/children"
-        )
-
-        with self.client.request(
-            "POST",
-            endpoint,
-            expected_status=(201,),
-            json={
-                "name": name,
-                "folder": {},
-                "@microsoft.graph.conflictBehavior": "fail",
-            },
-        ) as response:
-
-            item = response.json()
-
-        folder_id = item["id"]
-
-        if not isinstance(folder_id, str) or not folder_id or not isinstance(item.get("folder"), dict):
-            raise ConnectorError("Output folder creation could not be verified.")
-
-        self._output_folders.add(folder_id)
-
-        return folder_id
+    def verify_output_folder(self, folder_id: str) -> RemoteFolderIdentity:
+        """Return independently verified metadata for a session-owned folder."""
+        return self._get_folder_manager().verify(folder_id)
 
     def upload(
         self, local_path: str | Path, folder_id: str,
@@ -416,8 +409,6 @@ class GraphDriveConnector(BaseConnector):
         import tempfile
 
         self._require_connection()
-        if folder_id not in self._output_folders:
-            raise UploadError("Destination was not created by this connector.")
         local_path = Path(local_path)
         name = validate_filename(filename or local_path.name)
         if local_path.is_symlink() or not local_path.is_file():
@@ -433,6 +424,10 @@ class GraphDriveConnector(BaseConnector):
             self._item_endpoint(self.output_drive_id, folder_id)
             + f":/{encode(name)}:/createUploadSession"
         )
+        try:
+            self._get_folder_manager().require_destination(folder_id)
+        except RemoteIdentityError:
+            raise UploadError("Destination folder could not be verified.") from None
         with self.client.request(
             "POST", endpoint, expected_status=(200, 201),
             json={"item": {"@microsoft.graph.conflictBehavior": "fail", "name": name}},
@@ -495,6 +490,8 @@ class GraphDriveConnector(BaseConnector):
                 if (remote_checksum != original_checksum
                         or not self._verify_remote_item(metadata, folder_id)):
                     raise RemoteVerificationError("Uploaded content or version verification failed.")
+                # Detect a folder or ancestor moved during the transfer.
+                self._get_folder_manager().require_destination(folder_id)
                 metadata.sha256 = remote_checksum
                 return metadata
             except Exception:
@@ -543,5 +540,8 @@ class GraphDriveConnector(BaseConnector):
 
     def close(self) -> None:
 
-        self.client.close()
-        self._connected = False
+        try:
+            self.client.close()
+        finally:
+            self._connected = False
+            self._folder_manager = None

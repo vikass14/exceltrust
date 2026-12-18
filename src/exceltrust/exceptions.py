@@ -151,3 +151,7 @@ class UnsafeRemoteURLError(ConnectorError):
 
 class RemoteIdentityError(ConnectorError):
     """Remote item identity differs from expected metadata."""
+
+
+class RemoteFolderCreationUncertainError(ConnectorError):
+    """Remote folder creation may have occurred but was not verified."""

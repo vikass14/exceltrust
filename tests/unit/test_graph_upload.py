@@ -1,4 +1,3 @@
-
 """Cloud upload integrity and failure-handling tests."""
 
 from hashlib import sha256
@@ -43,6 +42,10 @@ FOLDER_ID = "output-folder-1"
 
 DRIVE_ID = "drive-1"
 
+SOURCE_FOLDER_ID = "source-folder-1"
+
+UPLOADED_ITEM_ID = "uploaded-item-1"
+
 
 # ============================================================
 # HELPERS
@@ -64,7 +67,7 @@ def make_response(status_code, payload=None):
 def remote_item():
 
     return {
-        "id": "uploaded-item-1",
+        "id": UPLOADED_ITEM_ID,
         "name": "output.xlsx",
         "size": len(CONTENT),
         "eTag": "version-1",
@@ -96,7 +99,7 @@ def connector():
     source = SourceConfig(
         type=SourceType.ONEDRIVE,
         drive_id=DRIVE_ID,
-        folder_item_id="source-folder-1",
+        folder_item_id=SOURCE_FOLDER_ID,
     )
 
     destination = DestinationConfig(
@@ -112,12 +115,62 @@ def connector():
         5 * 1024 * 1024
     )
 
-    client.request.return_value = make_response(
-        200,
-        {"uploadUrl": UPLOAD_URL},
-    )
+    # Keep folder evidence separate from uploaded-file metadata so that
+    # file-specific fault injection cannot corrupt the folder checks.
+    parent_endpoint = f"/drives/{DRIVE_ID}/items/{SOURCE_FOLDER_ID}"
+    folder_endpoint = f"/drives/{DRIVE_ID}/items/{FOLDER_ID}"
+    file_endpoint = f"/drives/{DRIVE_ID}/items/{UPLOADED_ITEM_ID}"
 
-    client.get_json.return_value = remote_item()
+    folders = {
+        parent_endpoint: {
+            "id": SOURCE_FOLDER_ID,
+            "name": "source",
+            "folder": {},
+            "parentReference": {
+                "driveId": DRIVE_ID,
+                "id": "drive-root",
+            },
+        },
+    }
+
+    client.file_get = Mock(return_value=remote_item())
+
+    def get_json(endpoint):
+
+        if endpoint in folders:
+            return folders[endpoint]
+
+        if endpoint == file_endpoint:
+            return client.file_get(endpoint)
+
+        raise AssertionError("Unexpected Graph GET endpoint")
+
+    def create_folder(method, endpoint, **kwargs):
+
+        assert method == "POST"
+        assert endpoint == parent_endpoint + "/children"
+        assert kwargs["expected_status"] == (201,)
+
+        payload = kwargs["json"]
+        assert payload["folder"] == {}
+        assert payload["@microsoft.graph.conflictBehavior"] == "fail"
+
+        folder = {
+            "id": FOLDER_ID,
+            "name": payload["name"],
+            "folder": {},
+            "parentReference": {
+                "driveId": DRIVE_ID,
+                "id": SOURCE_FOLDER_ID,
+            },
+        }
+
+        folders[folder_endpoint] = folder
+
+        return make_response(201, folder.copy())
+
+    client.get_json.side_effect = get_json
+    client.request.side_effect = create_folder
 
     instance = OneDriveConnector(
         source,
@@ -129,9 +182,22 @@ def connector():
 
     instance.output_drive_id = DRIVE_ID
 
-    instance.output_parent_id = "source-folder-1"
+    instance.output_parent_id = SOURCE_FOLDER_ID
 
-    instance._output_folders.add(FOLDER_ID)
+    # Use the real public folder creation API. The production registry
+    # is populated only after the mocked POST and independent GET checks.
+    assert instance.create_output_folder("TEST") == FOLDER_ID
+
+    # The upload tests must observe only requests made after setup.
+    client.request.reset_mock()
+    client.request.side_effect = None
+    client.request.return_value = make_response(
+        200,
+        {"uploadUrl": UPLOAD_URL},
+    )
+
+    client.get_json.reset_mock()
+    client.file_get.reset_mock()
 
     return instance
 
@@ -210,7 +276,25 @@ def test_successful_upload(
 
     assert result.etag == "version-1"
 
-    assert connector.client.get_json.call_count == 2
+    # Uploaded-file checks remain exactly two. Folder and parent checks
+    # are additionally performed before and after publication.
+    assert connector.client.file_get.call_count == 2
+
+    folder_endpoint = f"/drives/{DRIVE_ID}/items/{FOLDER_ID}"
+    parent_endpoint = f"/drives/{DRIVE_ID}/items/{SOURCE_FOLDER_ID}"
+    file_endpoint = f"/drives/{DRIVE_ID}/items/{UPLOADED_ITEM_ID}"
+
+    assert [
+        call.args[0]
+        for call in connector.client.get_json.call_args_list
+    ] == [
+        folder_endpoint,
+        parent_endpoint,
+        file_endpoint,
+        file_endpoint,
+        folder_endpoint,
+        parent_endpoint,
+    ]
 
     verified_download.assert_called_once()
 
@@ -670,7 +754,7 @@ def test_remote_identity_mismatch(
 
     changed[field] = value
 
-    connector.client.get_json.return_value = changed
+    connector.client.file_get.return_value = changed
 
     with pytest.raises(RemoteVerificationError):
 
@@ -695,7 +779,7 @@ def test_remote_version_changes_after_download(
 
     changed["eTag"] = "version-2"
 
-    connector.client.get_json.side_effect = [
+    connector.client.file_get.side_effect = [
         remote_item(),
         changed,
     ]
