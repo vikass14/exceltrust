@@ -2,11 +2,13 @@
 
 from pathlib import Path
 from importlib.metadata import version
+import json
 
 import typer
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from exceltrust.config import load_config
 
@@ -374,6 +376,155 @@ def preview_cloud(
         "[green]All discovered workbooks "
         "passed preview validation.[/green]"
     )
+
+# Cloud publication is an explicit command, never an alias for run or preview.
+_CLOUD_PUBLICATION_FIELDS = (
+    "run_id", "configuration_hash", "source_type", "execution_mode",
+    "publication_enabled", "passed", "run_status", "discovered_files",
+    "processed_files", "published_files", "rejected_files", "failed_files",
+    "unprocessed_files", "cleanup_failures", "output_root_verified",
+    "reconciliation_required", "journal_completed", "unresolved_mutations",
+)
+
+
+def _cloud_error(message: str, error_type: str, json_output: bool) -> None:
+    if json_output:
+        typer.echo(json.dumps({"error_type": error_type, "message": message}))
+    else:
+        console.print(f"[red]{message} ({error_type})[/red]")
+    raise typer.Exit(code=1)
+
+
+@app.command("publish-cloud")
+def publish_cloud(
+    config: Path = typer.Option(..., "--config", help="Path to the cloud configuration file."),
+    confirm_publication: bool = typer.Option(
+        False, "--confirm-publication",
+        help="Explicitly authorize verified new cloud output folder creation and uploads.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit a redacted JSON summary."),
+):
+    """Publish accepted cloud workbooks; explicit confirmation is mandatory."""
+    if confirm_publication is not True:
+        _cloud_error(
+            "Publication refused. Use preview-cloud first; confirmation is required.",
+            "ConfirmationRequired", json_output,
+        )
+    try:
+        pipeline = ExcelTrustPipeline(load_config(config))
+        result = pipeline.publish_cloud(confirm_publication=True)
+        # Deliberately omit detailed connector responses, paths, source names
+        # and per-workbook values even if added to the executor in future.
+        summary = {key: result[key] for key in _CLOUD_PUBLICATION_FIELDS}
+        if (
+            summary["execution_mode"] != "cloud_publication"
+            or summary["publication_enabled"] is not True
+            or type(summary["passed"]) is not bool
+            or type(summary["reconciliation_required"]) is not bool
+        ):
+            raise ValueError("Invalid cloud publication summary.")
+    except Exception as exc:
+        _cloud_error(
+            "Cloud publication failed. Inspect recover-cloud before retrying.",
+            type(exc).__name__, json_output,
+        )
+
+    if json_output:
+        typer.echo(json.dumps(summary, allow_nan=False))
+    else:
+        table = Table(title="ExcelTrust Cloud Publication")
+        table.add_column("Metric")
+        table.add_column("Value")
+        for key, value in summary.items():
+            table.add_row(key.replace("_", " ").title(), str(value))
+        console.print(table)
+
+    if (
+        summary["passed"] is not True
+        or summary["reconciliation_required"] is True
+        or summary["journal_completed"] is not True
+        or summary["run_status"] != "completed"
+        or summary["published_files"] != summary["discovered_files"]
+        or summary["discovered_files"] <= 0
+        or any(summary[key] for key in (
+            "failed_files", "rejected_files", "unprocessed_files", "cleanup_failures",
+            "unresolved_mutations",
+        ))
+    ):
+        if not json_output:
+            console.print(
+                "[yellow]Cloud publication did not fully pass. "
+                "Inspect the journal before any retry.[/yellow]"
+            )
+        raise typer.Exit(code=2)
+
+    if not json_output:
+        console.print("[green]All discovered workbooks published with verified receipts.[/green]")
+
+
+@app.command("recover-cloud")
+def recover_cloud(
+    config: Path = typer.Option(..., "--config", help="Configuration locating the private run store."),
+    run_id: str | None = typer.Option(
+        None, "--run-id", help="Inspect one recorded run; omit to list all runs.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit redacted local inspection evidence."),
+):
+    """Inspect local cloud journals without Microsoft access or state changes."""
+    from exceltrust.orchestration.cloud_inspection import CloudRunInspector
+
+    try:
+        settings = load_config(config)
+        report = CloudRunInspector(
+            settings.orchestration.working_directory,
+            settings.configuration_hash(),
+        ).inspect(run_id)
+    except Exception as exc:
+        _cloud_error(
+            "Cloud recovery inspection failed. Preserve the existing journal.",
+            type(exc).__name__, json_output,
+        )
+
+    if json_output:
+        typer.echo(json.dumps(report, allow_nan=False))
+    else:
+        console.print("[yellow]Local evidence only. No remote checks or writes performed.[/yellow]")
+        console.print("Configuration hash:", report["configuration_hash"])
+        console.print("Recorded runs:", report["total_runs"])
+        console.print("Blocking entries:", report["blocking_entries"])
+        table = Table(title="ExcelTrust Cloud Recovery (inspection)")
+        for heading in ("Run ID", "Configuration matches", "Status", "Verified", "Unresolved"):
+            table.add_column(heading)
+        for row in report["runs"]:
+            table.add_row(
+                row["run_id"] or "Invalid entry",
+                "yes" if row["configuration_matches"] else "no",
+                row["status"],
+                str(row["verified_operations"]) if row["verified_operations"] is not None else "unknown",
+                str(row["unresolved_operations"]) if row["unresolved_operations"] is not None else "unknown",
+            )
+        console.print(table)
+        if run_id is not None:
+            operations = Table(title="Recorded operation decisions")
+            for heading in ("Operation ID", "Kind", "State", "Action", "Reason"):
+                operations.add_column(heading)
+            for row in report["runs"]:
+                for operation in row["operations"]:
+                    operations.add_row(
+                        Text(operation["operation_id"]), operation["kind"], operation["status"],
+                        operation["action"], operation["reason"],
+                    )
+            console.print(operations)
+        if not report["store_exists"]:
+            console.print("No cloud publication store has been created.")
+        if report["review_required"]:
+            console.print(
+                "[red]Prior run evidence requires review. "
+                "No automatic reconciliation or retry was performed.[/red]"
+            )
+    if report["review_required"]:
+        raise typer.Exit(code=2)
+
 
 def main():
 

@@ -88,9 +88,11 @@ class CloudRunStore:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _sync_directory(self.root)
             self._verify_prior_runs()
-        except Exception:
+        except BaseException as exc:
             if descriptor is not None:
                 os.close(descriptor)
+            if not isinstance(exc, Exception):
+                raise
             raise CheckpointError("Publication storage is unavailable or a prior run needs review.") from None
         self._active = True
         self._journal = None
@@ -100,6 +102,48 @@ class CloudRunStore:
             self._active = False
             self._journal = None
             os.close(descriptor)
+
+    @contextmanager
+    def inspection(self) -> Iterator[bool]:
+        """Lock existing storage for inspection; never create a run or lock.
+
+        SQLite may perform its normal local rollback recovery on open.
+        No publication records or completion markers are changed here.
+        """
+        if self._active or os.name != "posix":
+            raise CheckpointError("Cloud inspection requires inactive POSIX storage.")
+        import fcntl
+
+        descriptor = None
+        exists = False
+        try:
+            for path in (self.workspace_root, self.root):
+                if ".." in path.parts or any(item.is_symlink() for item in (path, *path.parents)):
+                    raise CheckpointError("Invalid publication storage path.")
+                try:
+                    _directory(path)
+                except FileNotFoundError:
+                    break
+            else:
+                lock = self.root / ".lock"
+                descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                info = os.fstat(descriptor)
+                entry = lock.lstat()
+                if not _ordinary(info) or (info.st_dev, info.st_ino) != (entry.st_dev, entry.st_ino):
+                    raise CheckpointError("Invalid publication lock.")
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                exists = True
+        except BaseException as exc:
+            if descriptor is not None:
+                os.close(descriptor)
+            if not isinstance(exc, Exception):
+                raise
+            raise CheckpointError("Publication storage is busy, unavailable or unsafe.") from None
+        try:
+            yield exists
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     @staticmethod
     def _completion_payload(journal: CloudPublicationJournal) -> bytes:
