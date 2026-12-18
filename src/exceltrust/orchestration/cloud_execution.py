@@ -216,6 +216,8 @@ class CloudPreviewExecutor:
         self,
         source: FileMetadata,
         workspace: TemporaryWorkspace,
+        *,
+        publish_validated: Callable | None = None,
     ) -> dict:
 
         result = self._new_result(source)
@@ -346,6 +348,13 @@ class CloudPreviewExecutor:
             self.runtime.verify_source(source)
 
             result["status"] = "validated"
+
+            # A preview never supplies a publication callback. The new
+            # explicit executor uses the same validation path and publishes
+            # while the isolated candidate still exists.
+            if publish_validated is not None:
+                stage = "publication"
+                publish_validated(source, outcome, result)
 
             return result
 

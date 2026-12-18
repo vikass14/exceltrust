@@ -138,6 +138,18 @@ class ExcelTrustPipeline:
         processor=self.workbook_processor,
     )
         return executor.run()
+    def publish_cloud(self, *, confirm_publication: bool = False) -> dict:
+        """Explicitly run journal-backed cloud publication; never implicit."""
+        from exceltrust.orchestration.cloud_publication_execution import (
+            CloudPublicationExecutor,
+        )
+
+        executor = CloudPublicationExecutor(
+            self.config,
+            processor=self.workbook_processor,
+        )
+        return executor.run(confirm_publication=confirm_publication)
+
     def discover_sources(self) -> list[FileMetadata]:
         """Discover sources through the configured storage provider."""
         runtime = ConnectorRuntime(self.config)
