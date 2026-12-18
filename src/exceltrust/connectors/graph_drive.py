@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 from pathlib import Path
 from urllib.parse import quote
 
@@ -25,6 +26,13 @@ from exceltrust.connectors.remote_folders import (
     RemoteFolderIdentity,
     RemoteFolderManager,
     plan_output_folder_name,
+)
+
+from exceltrust.connectors.remote_verification import (
+    RemoteFileExpectation,
+    RemotePublicationVerifier,
+    RemoteVerificationEvidence,
+    check_verification_capacity,
 )
 
 from exceltrust.exceptions import (
@@ -390,6 +398,14 @@ class GraphDriveConnector(BaseConnector):
     ) -> str:
         """Create a unique, independently verified output root."""
         name = plan_output_folder_name(prefix)
+        return self.create_named_output_folder(name)
+
+    def create_named_output_folder(self, name: str) -> str:
+        """Create the exact timestamped root recorded in a durable intent."""
+        if not isinstance(name, str) or not re.fullmatch(
+            r".+_\d{8}_\d{6}_\d{6}_[0-9a-f]{8}", name
+        ):
+            raise ConnectorError("Output root name must be a planned timestamped name.")
         return self._get_folder_manager().create_root(name).item_id
 
     def create_output_subfolder(self, parent_id: str, name: str) -> str:
@@ -406,7 +422,6 @@ class GraphDriveConnector(BaseConnector):
     ) -> FileMetadata:
         """Publish without overwrite; verify remote bytes and version."""
         import hashlib
-        import tempfile
 
         self._require_connection()
         local_path = Path(local_path)
@@ -425,9 +440,15 @@ class GraphDriveConnector(BaseConnector):
             + f":/{encode(name)}:/createUploadSession"
         )
         try:
-            self._get_folder_manager().require_destination(folder_id)
+            folder = self._get_folder_manager().require_destination(folder_id)
         except RemoteIdentityError:
             raise UploadError("Destination folder could not be verified.") from None
+        # Reserve no space, but fail before a mutation if read-back space is
+        # already insufficient. The verifier reassesses immediately before GET.
+        try:
+            check_verification_capacity(size, max_bytes=maximum)
+        except RemoteVerificationError:
+            raise UploadError("Insufficient or unavailable verification storage.") from None
         with self.client.request(
             "POST", endpoint, expected_status=(200, 201),
             json={"item": {"@microsoft.graph.conflictBehavior": "fail", "name": name}},
@@ -480,19 +501,14 @@ class GraphDriveConnector(BaseConnector):
                 if sha256_file(local_path) != original_checksum:
                     raise RemoteVerificationError("Local output changed during upload.")
                 metadata = self._metadata(item, self.output_drive_id)
-                if (metadata.name != name or metadata.size_bytes != size
-                        or not self._verify_remote_item(metadata, folder_id)):
-                    raise RemoteVerificationError("Uploaded identity verification failed.")
-                with tempfile.TemporaryDirectory() as directory:
-                    verification_path = Path(directory) / name
-                    self._stream_download(metadata, verification_path)
-                    remote_checksum = sha256_file(verification_path)
-                if (remote_checksum != original_checksum
-                        or not self._verify_remote_item(metadata, folder_id)):
-                    raise RemoteVerificationError("Uploaded content or version verification failed.")
-                # Detect a folder or ancestor moved during the transfer.
-                self._get_folder_manager().require_destination(folder_id)
-                metadata.sha256 = remote_checksum
+                evidence = self.verify_published_file(
+                    metadata,
+                    folder,
+                    expected_filename=name,
+                    expected_size=size,
+                    expected_checksum=original_checksum,
+                )
+                metadata.sha256 = evidence.sha256
                 return metadata
             except Exception:
                 if confirmed:
@@ -509,6 +525,63 @@ class GraphDriveConnector(BaseConnector):
                 except requests.RequestException:
                     pass
                 raise UploadError("Cloud upload failed before final chunk.") from None
+
+    def _publication_verifier(
+        self,
+        max_bytes: int,
+        download,
+    ) -> RemotePublicationVerifier:
+        return RemotePublicationVerifier(
+            read_item=lambda drive, item: self.client.get_json(
+                self._item_endpoint(drive, item)
+            ),
+            download=download,
+            verify_folder=self._get_folder_manager().require_destination,
+            max_bytes=max_bytes,
+        )
+
+    def verify_published_file(
+        self,
+        metadata: FileMetadata,
+        folder: RemoteFolderIdentity,
+        *,
+        expected_filename: str,
+        expected_size: int,
+        expected_checksum: str,
+    ) -> RemoteVerificationEvidence:
+        """Independently read a session-owned output and verify exact bytes."""
+        self._require_connection()
+        if (
+            not isinstance(folder, RemoteFolderIdentity)
+            or metadata.drive_id != folder.drive_id
+            or metadata.drive_id != self.output_drive_id
+            or metadata.name != expected_filename
+            or type(metadata.size_bytes) is not int
+            or metadata.size_bytes != expected_size
+            or metadata.source_type != self.source_config.type
+            or (metadata.drive_id == self.drive_id and metadata.remote_item_id == self.folder_id)
+        ):
+            raise RemoteVerificationError("Uploaded identity differs from expected evidence.")
+        expectation = RemoteFileExpectation(
+            folder=folder, item_id=metadata.remote_item_id,
+            filename=expected_filename, etag=metadata.etag,
+            size_bytes=expected_size, sha256=expected_checksum,
+        )
+        verifier = self._publication_verifier(
+            self.security.max_file_size_mb * 1024 * 1024,
+            lambda path: self._stream_download(metadata, path),
+        )
+        evidence = verifier.verify(expectation)
+        if (
+            metadata.drive_id != expectation.folder.drive_id
+            or metadata.remote_item_id != expectation.item_id
+            or metadata.etag != expectation.etag
+            or metadata.name != expectation.filename
+            or metadata.size_bytes != expectation.size_bytes
+            or metadata.source_type != self.source_config.type
+        ):
+            raise RemoteVerificationError("Upload metadata changed during verification.")
+        return evidence
 
     def _verify_remote_item(self, source: FileMetadata, folder_id: str) -> bool:
         if not (source.drive_id and source.remote_item_id and source.etag):

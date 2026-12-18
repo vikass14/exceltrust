@@ -19,7 +19,13 @@ from exceltrust.connectors.remote_folders import (
     RemoteFolderIdentity,
     validate_folder_name,
 )
+from exceltrust.orchestration.cloud_journal import (
+    CloudMutationIntent,
+    CloudMutationReceipt,
+    CloudPublicationJournal,
+)
 from exceltrust.exceptions import (
+    CheckpointError,
     PipelineError,
     RemoteFolderCreationUncertainError,
     RemotePublicationUncertainError,
@@ -186,8 +192,16 @@ class CloudPublisher:
     A possibly executed upload blocks further publication in this instance.
     """
 
-    def __init__(self, connector: CloudPublicationConnector):
+    def __init__(
+        self,
+        connector: CloudPublicationConnector,
+        *,
+        journal: CloudPublicationJournal | None = None,
+    ):
         self._connector = connector
+        # Optional only to preserve isolated, pre-integration unit callers.
+        # A cloud executor must always supply a durable journal.
+        self._journal = journal
         self._plans: dict[str, CloudPublicationPlan] = {}
         self._reserved: set[tuple[str, str, str]] = set()
         self._attempted: set[str] = set()
@@ -269,6 +283,8 @@ class CloudPublisher:
                     size_bytes=outcome.destination_size_bytes,
                 )
                 self._check_plan(plan, source)
+                if self._journal is not None:
+                    self._journal.register(CloudMutationIntent.for_plan(plan))
                 self._reserved.add(key)
                 self._plans[plan.publication_id] = plan
                 return plan
@@ -321,6 +337,14 @@ class CloudPublisher:
             except Exception:
                 raise PipelineError("Pre-publication verification failed.") from None
 
+            if self._journal is not None:
+                try:
+                    self._journal.begin(CloudMutationIntent.for_plan(plan))
+                except BaseException:
+                    # No remote write is attempted when the durable claim
+                    # fails or its persistence outcome is uncertain.
+                    self._blocked = True
+                    raise
             self._attempted.add(plan.publication_id)
             confirmed = False
             try:
@@ -333,9 +357,18 @@ class CloudPublisher:
                 # Upload verifies remote content. Recheck source, local
                 # evidence and output folder before returning a receipt.
                 self._check_plan(plan, source)
+                if self._journal is not None:
+                    self._journal.confirm(CloudMutationReceipt.for_file(receipt))
                 return receipt
             except BaseException as exc:
                 self._blocked = True
+                if self._journal is not None:
+                    try:
+                        self._journal.mark_uncertain(plan.publication_id)
+                    except CheckpointError:
+                        # The durable attempting or verified record remains
+                        # authoritative; never retry the remote operation.
+                        pass
                 if not isinstance(exc, Exception):
                     raise
                 if confirmed or isinstance(exc, RemoteVerificationError):

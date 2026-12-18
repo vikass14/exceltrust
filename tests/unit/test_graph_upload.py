@@ -277,7 +277,7 @@ def test_successful_upload(
     assert result.etag == "version-1"
 
     # Uploaded-file checks remain exactly two. Folder and parent checks
-    # are additionally performed before and after publication.
+    # are performed before upload and both before and after read-back.
     assert connector.client.file_get.call_count == 2
 
     folder_endpoint = f"/drives/{DRIVE_ID}/items/{FOLDER_ID}"
@@ -290,6 +290,8 @@ def test_successful_upload(
     ] == [
         folder_endpoint,
         parent_endpoint,
+        folder_endpoint,
+        parent_endpoint,
         file_endpoint,
         file_endpoint,
         folder_endpoint,
@@ -297,6 +299,9 @@ def test_successful_upload(
     ]
 
     verified_download.assert_called_once()
+
+    verification_path = verified_download.call_args.args[1]
+    assert not verification_path.parent.exists()
 
     storage.delete.assert_not_called()
 
@@ -877,3 +882,45 @@ def test_upload_error_does_not_expose_token(
         "private-synthetic-secret"
         not in str(error.value)
     )
+
+
+def test_verification_capacity_shortage_prevents_upload(
+    connector,
+    local_file,
+    storage,
+    monkeypatch,
+):
+
+    monkeypatch.setattr(
+        "exceltrust.connectors.remote_verification.shutil.disk_usage",
+        Mock(return_value=Mock(free=0)),
+    )
+
+    with pytest.raises(UploadError):
+
+        connector.upload(local_file, FOLDER_ID)
+
+    connector.client.request.assert_not_called()
+    storage.put.assert_not_called()
+
+
+def test_verification_capacity_shortage_after_confirmed_upload(
+    connector,
+    local_file,
+    storage,
+    verified_download,
+    monkeypatch,
+):
+
+    monkeypatch.setattr(
+        "exceltrust.connectors.remote_verification.shutil.disk_usage",
+        Mock(side_effect=[Mock(free=1024 ** 3), Mock(free=0)]),
+    )
+
+    with pytest.raises(RemoteVerificationError):
+
+        connector.upload(local_file, FOLDER_ID)
+
+    storage.put.assert_called_once()
+    verified_download.assert_not_called()
+    storage.delete.assert_not_called()
