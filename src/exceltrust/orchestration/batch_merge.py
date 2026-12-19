@@ -46,6 +46,35 @@ class MergeInput:
 
 
 @dataclass(frozen=True)
+class BatchSourceEvidence:
+    """Immutable input identity, selected schema and validation evidence."""
+
+    source_file: str
+    source_sheet: str
+    candidate_name: str
+    source_checksum: str
+    candidate_checksum: str
+    source_size_bytes: int
+    candidate_size_bytes: int
+    input_rows: int
+    input_headers: tuple[str, ...]
+    header_row: int
+    checks: tuple[tuple[str, str, str], ...]
+
+    @classmethod
+    def capture(cls, item: MergeInput, sheet_name: str, header_row: int, data):
+        outcome = item.outcome
+        return cls(
+            item.source_file, sheet_name, outcome.destination.name,
+            outcome.source_checksum, outcome.destination_checksum,
+            outcome.source_size_bytes, outcome.destination_size_bytes,
+            len(data), tuple(data.columns), header_row,
+            tuple((check.check_name, check.status.value, check.severity.value)
+                  for check in outcome.validation_results),
+        )
+
+
+@dataclass(frozen=True)
 class BatchMergeArtifact:
     """Local staged output and in-memory result for downstream stages."""
 
@@ -56,6 +85,7 @@ class BatchMergeArtifact:
     columns: int
     result: MergeResult
     column_mappings: tuple[ColumnMapping, ...] = ()
+    source_evidence: tuple[BatchSourceEvidence, ...] = ()
 
 
 def _refuse(message: str) -> None:
@@ -262,6 +292,7 @@ class BatchMergeProcessor:
             _refuse("Merge output already exists.")
 
         datasets = {}
+        evidence = []
         paths = set()
         labels = set()
         remaining = self.max_cells
@@ -280,6 +311,7 @@ class BatchMergeProcessor:
                 _refuse("Merged rows exceed the Excel row limit.")
             remaining -= len(data) * (len(data.columns) + 3)
             datasets[(item.source_file, sheet_name)] = data
+            evidence.append(BatchSourceEvidence.capture(item, sheet_name, header_row, data))
 
         if harmonisation is None:
             column_mappings = strict_column_mappings(datasets)
@@ -321,6 +353,7 @@ class BatchMergeProcessor:
                 columns=len(result.data.columns),
                 result=result,
                 column_mappings=column_mappings,
+                source_evidence=tuple(evidence),
             )
         finally:
             temp_path.unlink(missing_ok=True)
