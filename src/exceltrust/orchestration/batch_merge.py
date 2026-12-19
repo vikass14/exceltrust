@@ -24,6 +24,13 @@ from exceltrust.orchestration.workbook_evidence import (
     WorkbookProcessingOutcome,
 )
 from exceltrust.transformations.merging import DataMerger, MergeResult
+from exceltrust.transformations.batch_harmonisation import (
+    BatchHarmoniser,
+    ColumnMapping,
+    HarmonisationPlan,
+    strict_column_mappings,
+    verify_append_values,
+)
 
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_COLUMNS = 16_384
@@ -48,6 +55,7 @@ class BatchMergeArtifact:
     rows: int
     columns: int
     result: MergeResult
+    column_mappings: tuple[ColumnMapping, ...] = ()
 
 
 def _refuse(message: str) -> None:
@@ -63,7 +71,7 @@ def _valid_checksum(value: str) -> bool:
 
 
 class BatchMergeProcessor:
-    """Strict append of a named sheet across a complete, explicit input list."""
+    """Append selected validated sheets, with optional explicit harmonisation."""
 
     def __init__(self, *, max_cells: int = DEFAULT_MAX_CELLS) -> None:
         if type(max_cells) is not int or max_cells <= 0:
@@ -236,6 +244,7 @@ class BatchMergeProcessor:
         sheet_name: str,
         header_row: int = 1,
         output_name: str = "merged.xlsx",
+        harmonisation: HarmonisationPlan | None = None,
     ) -> BatchMergeArtifact:
         """Stage a merged workbook only after every input and output is verified."""
         if not isinstance(sheet_name, str) or not sheet_name.strip():
@@ -272,7 +281,17 @@ class BatchMergeProcessor:
             remaining -= len(data) * (len(data.columns) + 3)
             datasets[(item.source_file, sheet_name)] = data
 
+        if harmonisation is None:
+            column_mappings = strict_column_mappings(datasets)
+        else:
+            aligned = BatchHarmoniser().harmonise(
+                datasets, harmonisation, max_cells=self.max_cells
+            )
+            datasets = aligned.datasets
+            column_mappings = aligned.column_mappings
+
         result = DataMerger().append(datasets, require_same_schema=True)
+        verify_append_values(datasets, result.data)
         if len(result.data) != total_rows:
             _refuse("Merge row reconciliation failed.")
         if not total_rows:
@@ -301,6 +320,7 @@ class BatchMergeProcessor:
                 rows=len(result.data),
                 columns=len(result.data.columns),
                 result=result,
+                column_mappings=column_mappings,
             )
         finally:
             temp_path.unlink(missing_ok=True)
