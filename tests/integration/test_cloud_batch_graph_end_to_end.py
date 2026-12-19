@@ -30,6 +30,8 @@ from exceltrust.connectors.sharepoint import SharePointConnector
 from exceltrust.exceptions import PipelineError
 from exceltrust.orchestration.cloud_batch_execution import CloudBatchPublicationExecutor
 from exceltrust.orchestration.cloud_batch_plan import CloudBatchPlan, load_batch_plan
+from exceltrust.orchestration.cloud_multi_batch_execution import CloudMultiBatchPublicationExecutor
+from exceltrust.orchestration.multi_worksheet_plan import MultiWorksheetPlan
 from exceltrust.orchestration.cloud_inspection import CloudRunInspector
 from exceltrust.orchestration.cloud_journal import CloudPublicationJournal, DERIVED_TARGETS
 from exceltrust.orchestration.cloud_recovery import CloudRecoveryInspector
@@ -186,14 +188,26 @@ class SimulatedBatchHTTP:
         assert len(current) == 1
         intent = current[0]
         roles = {filename: role for role, (_, filename) in DERIVED_TARGETS.items()}
-        expected_kind = "derived_file" if kind == "file" and name in roles else kind
+        multi = journal.multi_batch_summary()
+        local_role_filename = name.split("__", 1)[-1] if multi is not None else name
+        parent_name = self.items[drive, parent]["name"]
+        expected_kind = (
+            "derived_file" if kind == "file" and local_role_filename in roles
+            and (multi is None or parent_name != "values") else kind
+        )
         assert (intent.drive_id, intent.parent_id, intent.name, intent.kind) == (
             drive, parent, name, expected_kind
         )
         if expected_kind == "derived_file":
-            assert intent.artifact_role == roles[name]
+            assert intent.artifact_role == roles[local_role_filename]
             values = [r.intent.source for r in records if r.intent.kind == "file" and r.status == "verified"]
-            assert set(values) == set(intent.sources)
+            if multi is None:
+                assert set(values) == set(intent.sources)
+            else:
+                assert intent.worksheet_id == parent_name
+                sheet = next(s for s in multi["worksheets"] if s["worksheet_id"] == parent_name)
+                assert len(intent.sources) == sheet["source_count"]
+                assert set(intent.sources).issubset(values)
             assert len(values) == self.number_of_sources()
             assert intent.batch_plan_hash
         return intent
@@ -784,3 +798,70 @@ class TestCloudBatchGraphEndToEnd(unittest.TestCase):
         self.assertEqual(inspection.exit_code, 2, inspection.output)
         self.assertTrue(json.loads(inspection.output)["review_required"])
         self.assertEqual(before, (graph.requests, graph.mutations))
+
+    def run_multi_graph(self, config, graph):
+        plan = MultiWorksheetPlan.model_validate({"worksheets": [
+            {"worksheet_id": "data", "sheet_name": "Data",
+             "duplicate_key_columns": ["ID"], "long_id_columns": ["ID"],
+             "long_value_columns": ["Score", "Flag"], "notes_sheets": ["Notes"]},
+            {"worksheet_id": "returns", "sheet_name": "Returns",
+             "include_sources": ["second.xlsx"]},
+        ]})
+        executor = CloudMultiBatchPublicationExecutor(config, connector_factory=graph.connector)
+        with patch("exceltrust.connectors.graph_drive.requests.Session", side_effect=graph.storage):
+            return executor.run(plan, confirm_publication=True)
+
+    def setup_multi_graph(self, provider="onedrive", same_folder=False):
+        config = self.config(provider, same_folder)
+        graph = SimulatedBatchHTTP(config)
+        for name in ("first.xlsx", "second.xlsx"):
+            with BytesIO(workbook_bytes()) as stream:
+                book = load_workbook(stream)
+                sheet = book.create_sheet("Returns")
+                sheet.append(["ReturnID", "Amount"])
+                sheet.append(["R001", 20])
+                with BytesIO() as output:
+                    book.save(output)
+                    graph.add_source(name, output.getvalue())
+                book.close()
+        return config, graph
+
+    def assert_multi_success(self, config, graph, result):
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["published_values_files"], 2)
+        self.assertEqual(result["published_derived_files"], 13)
+        self.assertEqual(result["multi_batch"]["missing_operations"], 0)
+        journal = self.journal(config, graph, result)
+        records = journal.completion_records()
+        self.assertEqual(len(records), 20)
+        self.assertEqual(set(graph.readbacks), set(graph.outputs()))
+        for record in records:
+            if record.intent.worksheet_id == "returns":
+                self.assertEqual([s.name for s in record.intent.sources], ["second.xlsx"])
+        self.assert_clean_workspace()
+
+    def test_multi_worksheet_onedrive_through_graph_http(self):
+        config, graph = self.setup_multi_graph()
+        originals = dict(graph.contents)
+        result = self.run_multi_graph(config, graph)
+        self.assert_multi_success(config, graph, result)
+        for key, content in originals.items():
+            self.assertEqual(graph.contents[key], content)
+
+    def test_multi_worksheet_sharepoint_same_folder_through_graph_http(self):
+        config, graph = self.setup_multi_graph("sharepoint", same_folder=True)
+        result = self.run_multi_graph(config, graph)
+        self.assert_multi_success(config, graph, result)
+        self.assertIn("returns__merged.xlsx", graph.outputs())
+
+    def test_multi_worksheet_corrupted_remote_readback_requires_review(self):
+        config, graph = self.setup_multi_graph()
+        graph.fault = "readback"
+        graph.fault_name = "returns__merged.xlsx"
+        result = self.run_multi_graph(config, graph)
+        self.assertFalse(result["passed"], result)
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(result["published_derived_files"], 7)
+        self.assertGreater(result["multi_batch"]["missing_operations"], 0)
+        self.assertFalse((self.journal(config, graph, result).path.parent / "complete.json").exists())
+        self.assert_clean_workspace()

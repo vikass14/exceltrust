@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import stat
@@ -101,6 +102,7 @@ class CloudMutationIntent:
     sources: tuple[JournalSource, ...] = field(default=(), repr=False)
     batch_plan_hash: str | None = None
     artifact_role: str | None = None
+    worksheet_id: str | None = None
 
     @property
     def contributing_sources(self) -> tuple[JournalSource, ...]:
@@ -113,6 +115,7 @@ class CloudMutationIntent:
                 "sources": [asdict(source) for source in self.sources],
                 "batch_plan_hash": self.batch_plan_hash,
                 "artifact_role": self.artifact_role,
+                **({"worksheet_id": self.worksheet_id} if self.worksheet_id is not None else {}),
             }))
         return self.source.sha256
 
@@ -177,6 +180,8 @@ class CloudJournalRecord:
             "expected_size_bytes": self.intent.expected_size,
             **({
                 "artifact_role": self.intent.artifact_role,
+                **({"worksheet_id": self.intent.worksheet_id}
+                   if self.intent.worksheet_id is not None else {}),
                 "source_count": len(self.intent.sources),
                 "batch_plan_hash": self.intent.batch_plan_hash,
                 "lineage_checksum": self.intent.lineage_checksum,
@@ -197,6 +202,7 @@ def _validate_intent(intent: CloudMutationIntent) -> None:
         raise CheckpointError("Invalid cloud mutation target name.") from None
     if intent.kind != "derived_file" and (
         intent.sources != () or intent.batch_plan_hash is not None or intent.artifact_role is not None
+        or intent.worksheet_id is not None
     ):
         raise CheckpointError("Unexpected batch evidence on legacy mutation.")
     if intent.kind == "folder":
@@ -220,7 +226,19 @@ def _validate_intent(intent: CloudMutationIntent) -> None:
             or type(intent.sources) is not tuple or not intent.sources
             or not _checksum(intent.batch_plan_hash)
             or intent.artifact_role not in DERIVED_TARGETS
-            or (intent.folder_name, intent.name) != DERIVED_TARGETS[intent.artifact_role]
+            or (
+                intent.worksheet_id is None
+                and (intent.folder_name, intent.name) != DERIVED_TARGETS[intent.artifact_role]
+            )
+            or (
+                intent.worksheet_id is not None
+                and (
+                    not isinstance(intent.worksheet_id, str)
+                    or re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", intent.worksheet_id) is None
+                    or intent.folder_name != intent.worksheet_id
+                    or intent.name != f"{intent.worksheet_id}__{DERIVED_TARGETS[intent.artifact_role][1]}"
+                )
+            )
         ):
             raise CheckpointError("Incomplete derived publication lineage.")
     sources = intent.contributing_sources
@@ -297,13 +315,25 @@ class CloudPublicationJournal:
 
     def __init__(
         self, path: str | Path, run_id: str, configuration_hash: str, *, create: bool = False,
+        multi_manifest: dict | None = None,
     ):
         if not _valid_id(run_id) or not _checksum(configuration_hash):
             raise CheckpointError("Invalid journal run binding.")
         self.path = Path(path).absolute()
         self.run_id = run_id
         self.configuration_hash = configuration_hash
+        self._context_body = None
+        self._multi_manifest = None
         try:
+            if multi_manifest is not None:
+                if not create:
+                    raise CheckpointError("A manifest can only bind a new run.")
+                from exceltrust.orchestration.cloud_multi_manifest import expected_targets
+                # Copy via canonical JSON so callers cannot mutate authorization.
+                self._multi_manifest = json.loads(_json(multi_manifest))
+                expected_targets(self._multi_manifest)
+            if create:
+                self._context_body = self._expected_context()
             self._check_parent()
             if create:
                 # Exclusive reservation; never overwrite a prior journal.
@@ -371,7 +401,33 @@ class CloudPublicationJournal:
             raise
 
     def _expected_context(self) -> str:
-        return _json({"version": _VERSION, "run_id": self.run_id, "configuration_hash": self.configuration_hash})
+        context = {"version": _VERSION, "run_id": self.run_id,
+                   "configuration_hash": self.configuration_hash}
+        if self._multi_manifest is not None:
+            context.update(version="2", multi_manifest=self._multi_manifest)
+        return _json(context)
+
+    def _bind_context(self, stored) -> None:
+        if stored is None or _digest(stored[0]) != stored[1]:
+            raise CheckpointError("Cloud journal context checksum mismatch.")
+        body = stored[0]
+        if self._context_body is not None and body != self._context_body:
+            raise CheckpointError("Cloud journal context changed.")
+        context = json.loads(body)
+        version = context.get("version")
+        if version == "2":
+            from exceltrust.orchestration.cloud_multi_manifest import expected_targets
+            manifest = context.get("multi_manifest")
+            expected_targets(manifest)
+            self._multi_manifest = manifest
+        elif version == _VERSION:
+            self._multi_manifest = None
+        else:
+            raise CheckpointError("Unsupported cloud journal version.")
+        if body != self._expected_context():
+            raise CheckpointError("Cloud journal run or configuration changed.")
+        self._context_body = body
+
 
     def _initialize(self) -> None:
         db = self._connect()
@@ -396,9 +452,7 @@ class CloudPublicationJournal:
             # All writers lock before examining state. Readers get a consistent snapshot.
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             context = db.execute("SELECT body, digest FROM context WHERE id=1").fetchone()
-            expected = self._expected_context()
-            if context != (expected, _digest(expected)):
-                raise CheckpointError("Cloud journal run or configuration changed.")
+            self._bind_context(context)
             if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise CheckpointError("Cloud journal integrity check failed.")
             yield db
@@ -468,8 +522,34 @@ class CloudPublicationJournal:
                 or parent.receipt.name != intent.folder_name
             ):
                 raise CheckpointError("Cloud journal parent evidence is invalid.")
-        self._validate_batch_records(tuple(records.values()))
+        self._validate_run_records(tuple(records.values()))
         return records
+
+    def _validate_run_records(self, records, *, complete=False) -> None:
+        if self._multi_manifest is not None:
+            from exceltrust.orchestration.cloud_multi_manifest import validate_records
+            validate_records(self._multi_manifest, records, complete=complete)
+        else:
+            if any(record.intent.worksheet_id is not None for record in records):
+                raise CheckpointError("Worksheet-specific intent lacks its durable manifest.")
+            self._validate_batch_records(records)
+
+    def completion_records(self) -> tuple[CloudJournalRecord, ...]:
+        """A multi-sheet run must contain every planned operation, not just verified attempts."""
+        with self._transaction(write=False) as db:
+            records = tuple(self._read_records(db).values())
+            self._validate_run_records(records, complete=True)
+            if any(record.status != "verified" for record in records):
+                raise CheckpointError("Unresolved publication evidence prevents completion.")
+            return records
+
+    def multi_batch_summary(self) -> dict | None:
+        with self._transaction(write=False) as db:
+            records = tuple(self._read_records(db).values())
+            if self._multi_manifest is None:
+                return None
+            from exceltrust.orchestration.cloud_multi_manifest import summary
+            return summary(self._multi_manifest, records)
 
     @staticmethod
     def _validate_batch_records(records) -> None:
@@ -502,6 +582,8 @@ class CloudPublicationJournal:
         if record.intent.kind != "derived_file":
             for key in ("sources", "batch_plan_hash", "artifact_role"):
                 del data["intent"][key]
+        if record.intent.worksheet_id is None:
+            del data["intent"]["worksheet_id"]
         body = _json(data)
         return body, _digest(body)
 
@@ -539,7 +621,7 @@ class CloudPublicationJournal:
                 ):
                     raise CheckpointError("Target folder lacks a verified durable receipt.")
             record = CloudJournalRecord(intent, "prepared", _now())
-            self._validate_batch_records((*records.values(), record))
+            self._validate_run_records((*records.values(), record))
             db.execute(
                 "INSERT INTO operations VALUES (?, ?, ?, ?)",
                 (intent.operation_id, intent.target_key, *self._body(record)),
@@ -570,7 +652,11 @@ class CloudPublicationJournal:
                 for r in records.values()
             ):
                 raise CheckpointError("Remote identity is already recorded.")
-            self._update(db, CloudJournalRecord(record.intent, "verified", _now(), receipt))
+            confirmed = CloudJournalRecord(record.intent, "verified", _now(), receipt)
+            self._validate_run_records(tuple(
+                confirmed if key == receipt.operation_id else value for key, value in records.items()
+            ))
+            self._update(db, confirmed)
 
     def mark_uncertain(self, operation_id: str) -> None:
         """Never downgrade verified evidence or reauthorize an attempt."""

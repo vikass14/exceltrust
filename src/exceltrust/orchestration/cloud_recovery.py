@@ -77,6 +77,8 @@ class CloudRecoveryInspector:
                             ):
                                 action = "skip"
                                 reason = (
+                                    "Recorded worksheet artifact and its contributing originals re-verified; no mutation required."
+                                    if intent.worksheet_id is not None else
                                     "Recorded derived file and all original sources re-verified; no mutation required."
                                     if intent.kind == "derived_file" else
                                     "Recorded file and original source re-verified; no mutation required."

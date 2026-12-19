@@ -502,6 +502,48 @@ def publish_cloud_batch(
         raise typer.Exit(code=2)
 
 
+@app.command("publish-cloud-multi-batch")
+def publish_cloud_multi_batch(
+    config: Path = typer.Option(..., "--config", help="Cloud pipeline configuration."),
+    batch_plan: Path = typer.Option(..., "--batch-plan", help="Multi-worksheet JSON plan."),
+    confirm_publication: bool = typer.Option(False, "--confirm-publication"),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Publish all verified worksheet output sets using a durable complete-run manifest."""
+    if confirm_publication is not True:
+        _cloud_error("Explicit publication confirmation is required.", "ConfirmationRequired", json_output)
+    try:
+        from exceltrust.orchestration.cloud_multi_batch_execution import CloudMultiBatchPublicationExecutor
+        from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
+
+        result = CloudMultiBatchPublicationExecutor(load_config(config)).run(
+            load_multi_worksheet_plan(batch_plan), confirm_publication=True,
+        )
+    except Exception as exc:
+        _cloud_error("Cloud multi-batch execution failed.", type(exc).__name__, json_output)
+    if json_output:
+        typer.echo(json.dumps(result, allow_nan=False))
+    else:
+        table = Table(title="ExcelTrust Cloud Multi-Worksheet Batch")
+        table.add_column("Metric")
+        table.add_column("Value")
+        for key, value in result.items():
+            if key != "multi_batch":
+                table.add_row(key.replace("_", " ").title(), Text(str(value)))
+        console.print(table)
+        if result["multi_batch"] is not None:
+            details = Table(title="Worksheet publication evidence")
+            for heading in ("Worksheet", "Sources", "Verified artifacts", "Expected artifacts"):
+                details.add_column(heading)
+            for sheet in result["multi_batch"]["worksheets"]:
+                details.add_row(Text(sheet["worksheet_id"]), str(sheet["source_count"]),
+                                str(len(sheet["verified_artifact_roles"])),
+                                str(len(sheet["expected_artifact_roles"])))
+            console.print(details)
+    if result["passed"] is not True:
+        raise typer.Exit(code=2)
+
+
 @app.command("recover-cloud")
 def recover_cloud(
     config: Path = typer.Option(..., "--config", help="Configuration locating the private run store."),
@@ -555,6 +597,22 @@ def recover_cloud(
                         operation["action"], operation["reason"],
                     )
             console.print(operations)
+            for row in report["runs"]:
+                batch = row.get("multi_batch")
+                if batch is None:
+                    continue
+                console.print("Expected operations:", batch["expected_operations"])
+                console.print("Missing operations:", batch["missing_operations"])
+                worksheet_table = Table(title="Recorded worksheet evidence (local only)")
+                for heading in ("Worksheet", "Sources", "Verified", "Expected"):
+                    worksheet_table.add_column(heading)
+                for sheet in batch["worksheets"]:
+                    worksheet_table.add_row(
+                        Text(sheet["worksheet_id"]), str(sheet["source_count"]),
+                        str(len(sheet["verified_artifact_roles"])),
+                        str(len(sheet["expected_artifact_roles"])),
+                    )
+                console.print(worksheet_table)
         if not report["store_exists"]:
             console.print("No cloud publication store has been created.")
         if report["review_required"]:

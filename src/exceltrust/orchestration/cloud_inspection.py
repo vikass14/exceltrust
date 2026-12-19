@@ -49,9 +49,15 @@ class CloudRunInspector:
             _directory(path)
             journal = CloudPublicationJournal(path / "journal.sqlite", run_id, config_hash)
             records = journal.records()
+            multi = journal.multi_batch_summary()
+            if multi is not None:
+                row["multi_batch"] = multi
             row["operation_count"] = len(records)
             row["verified_operations"] = sum(record.status == "verified" for record in records)
-            row["unresolved_operations"] = len(records) - row["verified_operations"]
+            row["unresolved_operations"] = (
+                len(records) - row["verified_operations"]
+                + (multi["missing_operations"] if multi is not None else 0)
+            )
             try:
                 (path / "complete.json").lstat()
             except FileNotFoundError:
@@ -63,6 +69,7 @@ class CloudRunInspector:
             if details:
                 # Without remote probes, never describe a record as currently
                 # verified or claim that it is safe to adopt or retry it.
+                by_operation = {record.intent.operation_id: record.intent for record in records}
                 for decision in CloudRecoveryInspector(journal).assess():
                     action, reason = decision.action, decision.reason
                     if row["status"] == "sealed" and decision.status == "verified":
@@ -74,6 +81,9 @@ class CloudRunInspector:
                         "status": decision.status,
                         "action": action,
                         "reason": reason,
+                        **({"worksheet_id": by_operation[decision.operation_id].worksheet_id,
+                            "artifact_role": by_operation[decision.operation_id].artifact_role}
+                           if by_operation[decision.operation_id].worksheet_id is not None else {}),
                     })
             return row
         except Exception as exc:

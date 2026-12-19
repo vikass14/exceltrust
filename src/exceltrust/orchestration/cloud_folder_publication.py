@@ -34,8 +34,9 @@ class CloudFolderPublisher:
         self.connector = connector
         self.journal = journal
 
-    def create_root(self, prefix: str = "EXCELTRUST_OUTPUT") -> RemoteFolderIdentity:
-        name = plan_output_folder_name(prefix)
+    def create_root(self, prefix: str = "EXCELTRUST_OUTPUT", *,
+                    planned_name: str | None = None) -> RemoteFolderIdentity:
+        name = plan_output_folder_name(prefix) if planned_name is None else validate_folder_name(planned_name)
         intent = CloudMutationIntent(
             uuid4().hex, "folder", self.connector.output_drive_id,
             self.connector.output_parent_id, name, folder_role="root",

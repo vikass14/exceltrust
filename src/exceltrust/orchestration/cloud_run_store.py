@@ -147,9 +147,7 @@ class CloudRunStore:
 
     @staticmethod
     def _completion_payload(journal: CloudPublicationJournal) -> bytes:
-        records = journal.records()
-        if any(record.status != "verified" for record in records):
-            raise CheckpointError("Unresolved publication evidence prevents completion.")
+        records = journal.completion_records()
         # A structural seal, not authentication of a malicious same-user edit.
         payload = {
             "version": 1,
@@ -157,6 +155,10 @@ class CloudRunStore:
             "configuration_hash": journal.configuration_hash,
             "verified_operations": sorted(record.intent.operation_id for record in records),
         }
+        multi = journal.multi_batch_summary()
+        if multi is not None:
+            from hashlib import sha256
+            payload["multi_context_sha256"] = sha256(journal._context_body.encode("utf-8")).hexdigest()
         return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -182,7 +184,8 @@ class CloudRunStore:
                 journal = CloudPublicationJournal(run / "journal.sqlite", run.name, group.name)
                 self._verify_seal(journal)
 
-    def create(self, run_id: str, configuration_hash: str) -> CloudPublicationJournal:
+    def create(self, run_id: str, configuration_hash: str, *,
+               multi_manifest: dict | None = None) -> CloudPublicationJournal:
         if not self._active or self._journal is not None:
             raise CheckpointError("No new cloud run may be allocated.")
         if not _hex(run_id, 32) or not _hex(configuration_hash, 64):
@@ -196,6 +199,7 @@ class CloudRunStore:
             _directory(run)
             self._journal = CloudPublicationJournal(
                 run / "journal.sqlite", run_id, configuration_hash, create=True,
+                multi_manifest=multi_manifest,
             )
             return self._journal
         except Exception:
