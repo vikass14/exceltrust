@@ -11,6 +11,7 @@ from exceltrust.exceptions import TransformationError
 from exceltrust.governance.checksum import sha256_file
 from exceltrust.governance.publication import AtomicPublisher
 from exceltrust.governance.retention import TemporaryWorkspace
+from exceltrust.governance.security import validate_filename
 from exceltrust.orchestration.batch_merge import (
     BatchMergeArtifact, MergeInput, EXCEL_MAX_ROWS, EXCEL_MAX_COLUMNS,
 )
@@ -89,10 +90,17 @@ class BatchReportsProcessor:
         schema: SchemaReportArtifact | None = None,
         notes_sheets: Sequence[str] = (),
         require_notes: bool = False,
+        output_prefix: str = "",
     ) -> BatchReportsArtifact:
         inputs = tuple(inputs)
+        if output_prefix:
+            validate_filename(output_prefix)
+        report_names = {
+            role: f"{output_prefix}__{name}" if output_prefix else name
+            for role, name in REPORT_NAMES.items()
+        }
         destinations = {
-            key: workspace.file_path("staging", name) for key, name in REPORT_NAMES.items()
+            key: workspace.file_path("staging", name) for key, name in report_names.items()
         }
         if any(path.exists() for path in destinations.values()):
             raise TransformationError("A batch report destination already exists.")
@@ -210,10 +218,10 @@ class BatchReportsProcessor:
 
             # Add placeholders to reconcile output dimensions before writing.
             placeholder = [
-                (role, REPORT_NAMES[role], "verified_local", None, None, merged.sha256)
+                (role, report_names[role], "verified_local", None, None, merged.sha256)
                 for role in ("mapping", "notes")
             ]
-            self_row = ("processing", REPORT_NAMES["processing"], "self_digest_excluded",
+            self_row = ("processing", report_names["processing"], "self_digest_excluded",
                         None, None, merged.sha256)
             processing_tables = {
                 "summary": (("metric", "value"), list(summary.items())),
@@ -228,7 +236,7 @@ class BatchReportsProcessor:
             processing_tables["artifacts"] = (
                 ARTIFACT_COLUMNS,
                 [*upstream, *(
-                    (role, REPORT_NAMES[role], "verified_local", pending[role][1],
+                    (role, report_names[role], "verified_local", pending[role][1],
                      pending[role][2], merged.sha256)
                     for role in ("mapping", "notes")
                 ), self_row],
@@ -248,7 +256,7 @@ class BatchReportsProcessor:
                     raise TransformationError("A batch report destination already exists.")
             results = {}
             for role, (path, checksum, size) in pending.items():
-                destination = workspace.file_path("staging", REPORT_NAMES[role])
+                destination = workspace.file_path("staging", report_names[role])
                 receipt = AtomicPublisher().publish(path, destination, checksum)
                 stat = receipt.destination.stat()
                 promoted.append((receipt.destination, checksum, stat.st_dev, stat.st_ino))

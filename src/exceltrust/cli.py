@@ -566,6 +566,39 @@ def recover_cloud(
         raise typer.Exit(code=2)
 
 
+@app.command("run-local-multi-batch")
+def run_local_multi_batch(
+    config: Path = typer.Option(..., "--config", help="Local pipeline configuration."),
+    batch_plan: Path = typer.Option(..., "--batch-plan", help="Multi-worksheet JSON plan."),
+    confirm_publication: bool = typer.Option(False, "--confirm-publication"),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Validate and publish separate output sets for configured local worksheets."""
+    if confirm_publication is not True:
+        _cloud_error("Local publication requires explicit confirmation.",
+                     "ConfirmationRequired", json_output)
+    from exceltrust.orchestration.local_multi_batch import LocalMultiBatchExecutor
+    from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
+
+    try:
+        result = LocalMultiBatchExecutor(load_config(config)).run(
+            load_multi_worksheet_plan(batch_plan), confirm_publication=confirm_publication,
+        )
+    except Exception as exc:
+        _cloud_error("Local multi-batch execution failed.", type(exc).__name__, json_output)
+    if json_output:
+        typer.echo(json.dumps(result, allow_nan=False))
+    else:
+        table = Table(title="ExcelTrust Local Multi-Worksheet Batch")
+        table.add_column("Metric")
+        table.add_column("Value")
+        for key, value in result.items():
+            table.add_row(key.replace("_", " ").title(), Text(str(value)))
+        console.print(table)
+    if not result["passed"]:
+        raise typer.Exit(code=2)
+
+
 def main():
 
     app()

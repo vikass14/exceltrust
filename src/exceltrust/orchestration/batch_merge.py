@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
@@ -275,6 +275,7 @@ class BatchMergeProcessor:
         header_row: int = 1,
         output_name: str = "merged.xlsx",
         harmonisation: HarmonisationPlan | None = None,
+        source_layouts: Mapping[str, tuple[str, int]] | None = None,
     ) -> BatchMergeArtifact:
         """Stage a merged workbook only after every input and output is verified."""
         if not isinstance(sheet_name, str) or not sheet_name.strip():
@@ -287,6 +288,14 @@ class BatchMergeProcessor:
         items = tuple(inputs)
         if not items:
             _refuse("No validated merge inputs supplied.")
+        layouts = dict(source_layouts or {})
+        if not set(layouts).issubset(item.source_file for item in items):
+            _refuse("Layout override refers to an unknown input.")
+        for selected_sheet, selected_header in layouts.values():
+            if not isinstance(selected_sheet, str) or not selected_sheet.strip():
+                _refuse("Invalid worksheet override.")
+            if type(selected_header) is not int or not 1 <= selected_header <= EXCEL_MAX_ROWS:
+                _refuse("Invalid header row override.")
         destination = workspace.file_path("staging", output_name)
         if destination.exists():
             _refuse("Merge output already exists.")
@@ -304,14 +313,17 @@ class BatchMergeProcessor:
                 _refuse("Merge input path or source label is duplicated.")
             paths.add(candidate)
             labels.add(label)
-            data = self._read(candidate, sheet_name, header_row, remaining)
+            selected_sheet, selected_header = layouts.get(
+                item.source_file, (sheet_name, header_row)
+            )
+            data = self._read(candidate, selected_sheet, selected_header, remaining)
             self._verify_input(workspace, item)
             total_rows += len(data)
             if total_rows + 1 > EXCEL_MAX_ROWS:
                 _refuse("Merged rows exceed the Excel row limit.")
             remaining -= len(data) * (len(data.columns) + 3)
-            datasets[(item.source_file, sheet_name)] = data
-            evidence.append(BatchSourceEvidence.capture(item, sheet_name, header_row, data))
+            datasets[(item.source_file, selected_sheet)] = data
+            evidence.append(BatchSourceEvidence.capture(item, selected_sheet, selected_header, data))
 
         if harmonisation is None:
             column_mappings = strict_column_mappings(datasets)
