@@ -902,6 +902,51 @@ def approve_assessment(
         for key, value in result.items():
             console.print(key.replace("_", " ").title() + ":", Text(str(value)))
 
+
+@app.command("verify-local-multi-batch")
+def verify_local_multi_batch(
+    config: Path = typer.Option(..., "--config", help="Original local pipeline configuration."),
+    batch_plan: Path = typer.Option(..., "--batch-plan", help="Original compiled multi-worksheet plan."),
+    output_directory: Path = typer.Option(..., "--output-directory", help="Completed run folder."),
+    manifest_sha256: str = typer.Option(..., "--manifest-sha256", help="Independently retained publication manifest SHA-256."),
+    verify_current_sources: bool = typer.Option(False, "--verify-current-sources", help="Also compare eligible originals to recorded publication checksums."),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Verify a completed local publication without repair, retry or output mutation."""
+    from exceltrust.orchestration.local_batch_verification import LocalBatchVerifier
+    from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
+    try:
+        report = LocalBatchVerifier(load_config(config)).run(
+            load_multi_worksheet_plan(batch_plan), output_directory,
+            manifest_sha256=manifest_sha256, verify_current_sources=verify_current_sources,
+        )
+    except Exception as exc:
+        _cloud_error("Local publication verification failed.", type(exc).__name__, json_output)
+    if json_output:
+        typer.echo(json.dumps(report, allow_nan=False))
+    else:
+        table = Table(title="ExcelTrust Local Publication Verification")
+        table.add_column("Metric")
+        table.add_column("Value")
+        for key, value in report.items():
+            if key not in {"worksheets", "approval_reference"}:
+                table.add_row(key.replace("_", " ").title(), Text(str(value)))
+        console.print(table)
+        if report["worksheets"]:
+            worksheets = Table(title="Recorded worksheet evidence")
+            for heading in ("Worksheet", "Rows", "Columns", "Sources", "Reports", "Rule gate"):
+                worksheets.add_column(heading)
+            for sheet in report["worksheets"]:
+                worksheets.add_row(Text(sheet["worksheet_id"]), str(sheet["rows"]),
+                                   str(sheet["columns"]), str(sheet["source_count"]),
+                                   str(sheet["report_count"]), sheet["rule_gate"])
+            console.print(worksheets)
+        if report["approval_reference"] is not None:
+            console.print("Recorded approval SHA-256:", report["approval_reference"]["approval_sha256"])
+        console.print("Read-only inspection. No transformation, repair or retry attempted.")
+    if not report["passed"]:
+        raise typer.Exit(code=2)
+
 def main():
 
     app()

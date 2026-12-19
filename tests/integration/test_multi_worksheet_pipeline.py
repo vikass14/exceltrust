@@ -124,6 +124,205 @@ class TestMultiWorksheetPipeline(TestCase):
         return approve_evidence(evidence, expected_sha256=evidence.fingerprint(), confirm=True,
                                 accept_rule_warnings=allow_warnings)
 
+    def verify_acceptance_run(self, result, *, check_sources=False, digest=None, root=None):
+        from exceltrust.orchestration.local_batch_verification import LocalBatchVerifier
+        return LocalBatchVerifier(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload),
+            root if root is not None else result["output_directory"],
+            manifest_sha256=digest if digest is not None else result["manifest_sha256"],
+            verify_current_sources=check_sources,
+        )
+
+    def test_acceptance_local_profile_approval_publication_and_verification(self):
+        from exceltrust.orchestration.assessment_evidence import load_approval, write_record
+        self.assertIsNotNone(self.compile_reusable_profile())
+        approval = self.approved_rehearsal()
+        private = self.root / "evidence"
+        private.mkdir(mode=0o700)
+        path = private / "approval.json"
+        digest = write_record(approval, path)
+        result = LocalMultiBatchExecutor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True,
+            approval=load_approval(path, digest))
+        self.assertTrue(result["passed"], result)
+        root = Path(result["output_directory"])
+        before = {p.relative_to(root): (p.stat().st_mtime_ns, sha256_file(p))
+                  for p in root.rglob("*") if p.is_file()}
+        verified = self.verify_acceptance_run(result, check_sources=True)
+        self.assertTrue(verified["passed"], verified)
+        self.assertTrue(verified["manifest_verified"])
+        self.assertTrue(verified["published_artifacts_verified"])
+        self.assertTrue(verified["current_sources_verified"])
+        self.assertEqual(verified["verified_values_files"], 2)
+        self.assertEqual(verified["verified_derived_files"], 13)
+        self.assertEqual(verified["approval_reference"], approval.reference())
+        self.assertEqual([s["report_count"] for s in verified["worksheets"]], [7, 6])
+        self.assertEqual(before, {p.relative_to(root): (p.stat().st_mtime_ns, sha256_file(p))
+                                  for p in root.rglob("*") if p.is_file()})
+        for path in root.rglob("*.xlsx"):
+            workbook = load_workbook(path, read_only=True, data_only=True)
+            try:
+                self.assertTrue(workbook.sheetnames)
+                if path.name == "orders__merged.xlsx":
+                    self.assertEqual(workbook.active["A2"].value, "001")
+                    self.assertEqual(workbook.active.max_row, 5)
+            finally:
+                workbook.close()
+        self.assertEqual({p: sha256_file(p) for p in self.source.iterdir()}, self.originals)
+
+    def test_acceptance_wrong_manifest_pin(self):
+        result = self.execute()
+        report = self.verify_acceptance_run(result, digest="0" * 64)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["failure_stage"], "manifest")
+        self.assertFalse(report["manifest_verified"])
+
+    def test_acceptance_manifest_missing_and_outside_destination(self):
+        result = self.execute()
+        root = Path(result["output_directory"])
+        (root / "BatchManifest.json").unlink()
+        self.assertFalse(self.verify_acceptance_run(result)["passed"])
+        report = self.verify_acceptance_run(result, root=self.source)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["failure_stage"], "run_directory")
+
+    def test_acceptance_changed_artifact_same_length(self):
+        result = self.execute()
+        root = Path(result["output_directory"])
+        path = root / "worksheets/orders/orders__merged.xlsx"
+        old = path.read_bytes()
+        path.write_bytes(bytes([old[0] ^ 1]) + old[1:])
+        report = self.verify_acceptance_run(result)
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["manifest_verified"])
+        self.assertFalse(report["published_artifacts_verified"])
+        self.assertEqual(report["failure_stage"], "artifact_integrity")
+
+    def test_acceptance_missing_and_unexpected_artifact(self):
+        result = self.execute()
+        root = Path(result["output_directory"])
+        path = root / "worksheets/orders/orders__merged.xlsx"
+        raw = path.read_bytes()
+        path.unlink()
+        self.assertFalse(self.verify_acceptance_run(result)["passed"])
+        path.write_bytes(raw)
+        extra = root / "worksheets/orders/extra.xlsx"
+        extra.write_bytes(raw)
+        report = self.verify_acceptance_run(result)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["failure_stage"], "artifact_tree")
+
+    @skipUnless(os.name == "posix", "POSIX links")
+    def test_acceptance_symlink_and_hardlink_artifacts(self):
+        result = self.execute()
+        root = Path(result["output_directory"])
+        path = root / "worksheets/orders/orders__merged.xlsx"
+        copy = self.root / "copy.xlsx"
+        path.rename(copy)
+        path.symlink_to(copy)
+        self.assertFalse(self.verify_acceptance_run(result)["passed"])
+        path.unlink()
+        os.link(copy, path)
+        self.assertFalse(self.verify_acceptance_run(result)["passed"])
+
+    def test_acceptance_pinned_but_invalid_manifest_structure(self):
+        result = self.execute()
+        root = Path(result["output_directory"])
+        path = root / "BatchManifest.json"
+        baseline = json.loads(path.read_text())
+        from copy import deepcopy
+        mutations = (
+            lambda value: value["artifacts"][0].update(path="../outside.xlsx"),
+            lambda value: value["artifacts"].pop(),
+            lambda value: value["worksheets"][0]["sources"][0].update(rows=999),
+            lambda value: value["worksheets"][0]["rule_checks"][0].update(status="failed"),
+            lambda value: value.update(workspace_cleanup_verified=False),
+        )
+        for mutate in mutations:
+            changed = deepcopy(baseline)
+            mutate(changed)
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            report = self.verify_acceptance_run(result, digest=sha256_file(path))
+            self.assertFalse(report["passed"], report)
+            self.assertEqual(report["failure_stage"], "manifest")
+
+    def test_acceptance_verification_distinguishes_historical_and_current_sources(self):
+        result = self.execute()
+        source = self.source / "source_1.xlsx"
+        book = load_workbook(source)
+        book["Orders"]["B2"] = 11
+        book.save(source)
+        book.close()
+        history = self.verify_acceptance_run(result)
+        self.assertTrue(history["passed"], history)
+        self.assertIsNone(history["current_sources_verified"])
+        current = self.verify_acceptance_run(result, check_sources=True)
+        self.assertFalse(current["passed"])
+        self.assertTrue(current["published_artifacts_verified"])
+        self.assertFalse(current["current_sources_verified"])
+        self.assertEqual(current["failure_stage"], "current_sources")
+
+    def test_acceptance_new_eligible_original_refused(self):
+        result = self.execute()
+        (self.source / "extra.xlsx").write_bytes((self.source / "source_1.xlsx").read_bytes())
+        current = self.verify_acceptance_run(result, check_sources=True)
+        self.assertFalse(current["passed"])
+        self.assertFalse(current["current_sources_verified"])
+
+    def test_acceptance_plan_drift_refused(self):
+        result = self.execute()
+        self.payload["worksheets"][0]["validation_rules"]["rules"][0]["maximum"] = 99
+        self.assertFalse(self.verify_acceptance_run(result)["passed"])
+
+    def test_acceptance_warning_gate_and_advanced_layout(self):
+        path = self.source / "source_1.xlsx"
+        book = load_workbook(path)
+        sheet = book["Orders"]
+        sheet.insert_rows(1)
+        sheet["B1"] = "Spend"
+        sheet.merge_cells("B1:C1")
+        sheet["A1"] = "ID"
+        sheet["A2"] = None
+        sheet.merge_cells("A1:A2")
+        book.save(path)
+        book.close()
+        self.originals[path] = sha256_file(path)
+        spec = self.payload["worksheets"][0]
+        spec["table_layout"] = {"header_rows": 2, "data_end_row": 4}
+        spec["harmonisation"]["source_mappings"]["source_1.xlsx"] = {
+            "Spend | Jan": "Jan", "Spend | Feb": "Feb"}
+        spec["validation_rules"]["rules"][0].update(maximum=1, severity="warning")
+        spec["allow_rule_warnings"] = True
+        approval = self.approved_rehearsal(allow_warnings=True)
+        result = LocalMultiBatchExecutor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+        self.assertTrue(result["passed"], result)
+        report = self.verify_acceptance_run(result, check_sources=True)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["worksheets"][0]["rule_gate"], "review_required")
+
+    @skipUnless(all(find_spec(n) for n in ("typer", "rich", "requests", "msal")),
+                "Full CLI dependencies unavailable")
+    def test_acceptance_verify_cli_success_and_refusal(self):
+        from typer.testing import CliRunner
+        import yaml
+        from exceltrust.cli import app
+        result = self.execute()
+        config = self.root / "verify.yaml"
+        config.write_text(yaml.safe_dump(self.config.model_dump(mode="json")), encoding="utf-8")
+        plan = self.root / "verify.json"
+        plan.write_text(json.dumps(self.payload), encoding="utf-8")
+        args = ["verify-local-multi-batch", "--config", str(config), "--batch-plan", str(plan),
+                "--output-directory", result["output_directory"], "--json",
+                "--verify-current-sources", "--manifest-sha256"]
+        runner = CliRunner()
+        passed = runner.invoke(app, args + [result["manifest_sha256"]])
+        self.assertEqual(passed.exit_code, 0, passed.output)
+        self.assertTrue(json.loads(passed.output)["current_sources_verified"])
+        refused = runner.invoke(app, args + ["0" * 64])
+        self.assertEqual(refused.exit_code, 2, refused.output)
+        self.assertFalse(json.loads(refused.output)["passed"])
+
     def test_approval_local_success_and_manifest(self):
         approval = self.approved_rehearsal()
         result = LocalMultiBatchExecutor(self.config).run(

@@ -195,6 +195,37 @@ class TestCloudMultiBatchPublication(TestCase):
             self.config, connector_factory=lambda config: self.connector
         ).run(MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
 
+    def test_acceptance_approved_cloud_inspection_is_read_only(self):
+        approval = self.approved_cloud_rehearsal()
+        result = self.run_approved_cloud(approval)
+        self.assertTrue(result["passed"], result)
+        statuses = dict(self.connector.uploaded)
+        operations = list(self.connector.operations)
+        report = CloudRunInspector(self.root, self.config.configuration_hash()).inspect(result["run_id"])
+        self.assertFalse(report["review_required"])
+        run = report["runs"][0]
+        self.assertEqual(run["status"], "sealed")
+        self.assertEqual(run["multi_batch"]["approval"], approval.reference())
+        self.assertEqual(run["verified_operations"], 20)
+        self.assertTrue(all(operation["action"] == "recorded_verified" for operation in run["operations"]))
+        self.assertEqual(self.connector.operations, operations)
+        self.assertEqual(self.connector.uploaded, statuses)
+
+    def test_acceptance_approved_cloud_interruption_requires_manual_review(self):
+        approval = self.approved_cloud_rehearsal()
+        self.connector.fail_upload = "returns__merged.xlsx"
+        result = self.run_approved_cloud(approval)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["approval_verified"])
+        before = list(self.connector.operations)
+        inspection = CloudRunInspector(self.root, self.config.configuration_hash()).inspect(result["run_id"])
+        self.assertTrue(inspection["review_required"])
+        self.assertEqual(inspection["runs"][0]["status"], "unsealed")
+        self.assertGreater(inspection["runs"][0]["unresolved_operations"], 0)
+        self.assertEqual(inspection["runs"][0]["multi_batch"]["approval"], approval.reference())
+        self.assertFalse(self.run_approved_cloud(approval)["passed"])
+        self.assertEqual(self.connector.operations, before)
+
     def test_approval_cloud_success_and_durable_reference(self):
         approval = self.approved_cloud_rehearsal()
         result = self.run_approved_cloud(approval)

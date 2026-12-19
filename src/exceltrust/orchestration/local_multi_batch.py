@@ -28,6 +28,7 @@ from exceltrust.orchestration.assessment_evidence import (
 )
 from exceltrust.orchestration.batch_merge import MergeInput
 from exceltrust.orchestration.cloud_publisher import _check_file
+from exceltrust.orchestration.local_batch_verification import MAX_MANIFEST_BYTES, read_pinned_manifest
 from exceltrust.orchestration.multi_worksheet import MultiWorksheetStager, verify_inputs
 from exceltrust.orchestration.multi_worksheet_plan import MultiWorksheetPlan
 from exceltrust.orchestration.storage_capacity import StorageCapacityManager
@@ -117,7 +118,8 @@ class LocalMultiBatchExecutor:
             "passed": False, "run_status": "failed", "output_directory": None,
             "discovered_files": 0, "validated_files": 0, "worksheet_count": 0,
             "published_values_files": 0, "published_derived_files": 0,
-            "workspace_cleanup_verified": False, "failure_stage": None, "error_type": None,
+            "workspace_cleanup_verified": False, "manifest_sha256": None,
+            "failure_stage": None, "error_type": None,
         }
         originals = {}
         files = []
@@ -280,7 +282,7 @@ class LocalMultiBatchExecutor:
             if approval_verified:
                 manifest["approval"] = approval.reference()
             payload = json.dumps(manifest, indent=2, allow_nan=False).encode("utf-8")
-            if expected_bytes + len(payload) > plan.max_total_output_bytes:
+            if len(payload) > MAX_MANIFEST_BYTES or expected_bytes + len(payload) > plan.max_total_output_bytes:
                 raise PipelineError("Manifest would exceed the output budget.")
             with tempfile.NamedTemporaryFile(dir=output, prefix=".manifest_", delete=False) as stream:
                 temporary = Path(stream.name)
@@ -293,10 +295,12 @@ class LocalMultiBatchExecutor:
                     raise
             try:
                 check_folders()
-                AtomicPublisher().publish(temporary, output / "BatchManifest.json", sha256(payload).hexdigest())
+                manifest_sha256 = sha256(payload).hexdigest()
+                AtomicPublisher().publish(temporary, output / "BatchManifest.json", manifest_sha256)
+                read_pinned_manifest(output / "BatchManifest.json", manifest_sha256)
             finally:
                 temporary.unlink(missing_ok=True)
-            summary.update(passed=True, run_status="completed")
+            summary.update(passed=True, run_status="completed", manifest_sha256=manifest_sha256)
         except Exception as exc:
             summary.update(failure_stage=phase, error_type=type(exc).__name__)
             if summary["output_directory"] is not None:
