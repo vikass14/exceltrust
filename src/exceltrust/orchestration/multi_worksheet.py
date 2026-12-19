@@ -121,6 +121,9 @@ class MultiWorksheetStager:
                 harmonisation=sheet.harmonisation.to_plan() if sheet.harmonisation else None,
                 source_layouts={key: (value.sheet_name, value.header_row)
                                 for key, value in sheet.source_layouts.items()},
+                table_layout=sheet.table_layout,
+                source_table_layouts={key: value.table_layout
+                                      for key, value in sheet.source_layouts.items()},
             )
             record("merged", merged)
             merged_cells += (merged.rows + 1) * merged.columns

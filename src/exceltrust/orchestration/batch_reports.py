@@ -230,6 +230,24 @@ class BatchReportsProcessor:
                 "artifacts": (ARTIFACT_COLUMNS, [*upstream, *placeholder, self_row]),
                 "metrics": (("artifact", "metric", "value"), metrics),
             }
+            layout_rows = []
+            for entry in merged.source_evidence:
+                layout = entry.table_layout
+                if layout is None:
+                    continue
+                header_end, data_start = layout.rows(entry.header_row)
+                layout_rows.append((
+                    entry.source_file, entry.source_sheet, entry.header_row, header_end,
+                    data_start, data_start + entry.input_rows - 1 if entry.input_rows else None,
+                    layout.first_column, layout.first_column + len(entry.input_headers) - 1,
+                    layout.header_separator, layout.expand_merged_headers,
+                ))
+            if layout_rows:
+                processing_tables["worksheet_layouts"] = (
+                    ("source_file", "source_sheet", "header_first", "header_last",
+                     "data_first", "data_last", "first_column", "last_column",
+                     "header_separator", "expand_merged_headers"), layout_rows,
+                )
             _check_tables(processing_tables, self.max_cells - mapping_cells - notes_cells)
             stage("mapping", mapping_tables)
             stage("notes", notes_tables)

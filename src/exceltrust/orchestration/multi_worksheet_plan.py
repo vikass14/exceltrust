@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 from exceltrust.exceptions import PipelineError
 from exceltrust.governance.security import validate_filename
 from exceltrust.orchestration.cloud_batch_plan import BatchHarmonisationConfig, _names
+from exceltrust.orchestration.worksheet_layout import TableLayout
 from exceltrust.transformations.merging import DataMerger
 from exceltrust.validation.rules import ValidationRuleSet
 
@@ -35,9 +36,13 @@ class WorksheetLayout(BaseModel):
     sheet_name: StrictStr
     header_row: StrictInt = Field(default=1, ge=1, le=1_048_576)
 
+    table_layout: TableLayout | None = None
+
     @model_validator(mode="after")
     def check_layout(self):
         _sheet_name(self.sheet_name)
+        if self.table_layout is not None:
+            self.table_layout.rows(self.header_row)
         return self
 
 
@@ -106,8 +111,13 @@ class MultiWorksheetPlan(BaseModel):
         return self
 
     def fingerprint(self) -> str:
+        payload = self.model_dump(mode="json")
+        for sheet in payload["worksheets"]:
+            for layout in (sheet, *sheet["source_layouts"].values()):
+                if layout["table_layout"] is None:
+                    del layout["table_layout"]
         return sha256(json.dumps(
-            self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), allow_nan=False
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()).hexdigest()
 
     def select(self, names: tuple[str, ...]) -> dict[str, tuple[str, ...]]:

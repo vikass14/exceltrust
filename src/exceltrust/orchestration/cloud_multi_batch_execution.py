@@ -51,6 +51,7 @@ def build_manifest(plan, staged, accepted, names, runtime, connector, root_name)
             layout = specification.source_layouts.get(evidence.source_file, specification)
             if (
                 evidence.source_sheet != layout.sheet_name or evidence.header_row != layout.header_row
+                or evidence.table_layout != layout.table_layout
                 or evidence.source_checksum != item.evidence.sha256
                 or evidence.source_size_bytes != item.evidence.size_bytes
                 or evidence.candidate_checksum != item.outcome.destination_checksum
@@ -61,6 +62,8 @@ def build_manifest(plan, staged, accepted, names, runtime, connector, root_name)
             layouts.append({
                 "source_file": evidence.source_file, "source_sheet": evidence.source_sheet,
                 "header_row": evidence.header_row, "rows": evidence.input_rows,
+                **({"table_layout": evidence.table_layout.model_dump(mode="json")}
+                   if evidence.table_layout is not None else {}),
             })
         roles = tuple(role for role in DERIVED_TARGETS if role != "long" or specification.long_id_columns)
         if tuple(a.role for a in sheet.artifacts) != roles:

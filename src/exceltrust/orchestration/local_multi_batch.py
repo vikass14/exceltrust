@@ -237,7 +237,9 @@ class LocalMultiBatchExecutor:
                         "worksheet_id": sheet.worksheet_id, "rows": sheet.rows, "columns": sheet.columns,
                         "sources": [{"source_file": e.source_file, "sheet": e.source_sheet,
                                      "header_row": e.header_row, "rows": e.input_rows,
-                                     "source_sha256": e.source_checksum} for e in sheet.sources],
+                                     "source_sha256": e.source_checksum,
+                                     **({"table_layout": e.table_layout.model_dump(mode="json")}
+                                        if e.table_layout is not None else {})} for e in sheet.sources],
                         "rule_gate": sheet.rule_gate,
                         "rule_checks": [{"name": n, "status": s, "severity": v}
                                         for n, s, v in sheet.rule_checks],

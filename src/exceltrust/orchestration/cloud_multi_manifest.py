@@ -10,6 +10,7 @@ import re
 
 from exceltrust.connectors.remote_folders import validate_folder_name
 from exceltrust.exceptions import CheckpointError
+from exceltrust.orchestration.worksheet_layout import TableLayout
 
 
 def _require(condition):
@@ -99,7 +100,9 @@ def expected_targets(manifest: dict) -> dict:
         _sequence(worksheet["sources"], len(values))
         selected = []
         for layout in worksheet["sources"]:
-            _keys(layout, "source_file source_sheet header_row rows")
+            _require(type(layout) is dict)
+            keys = "source_file source_sheet header_row rows"
+            _keys(layout, keys + " table_layout" if "table_layout" in layout else keys)
             name = layout["source_file"]
             _require(isinstance(name, str) and name.casefold() in by_name)
             source = by_name[name.casefold()]
@@ -109,6 +112,16 @@ def expected_targets(manifest: dict) -> dict:
                      and not any(c in layout["source_sheet"] for c in "[]:*?/" + chr(92)))
             _require(type(layout["header_row"]) is int and 1 <= layout["header_row"] <= 1_048_576
                      and type(layout["rows"]) is int and layout["rows"] >= 0)
+            if "table_layout" in layout:
+                try:
+                    table = TableLayout.model_validate(layout["table_layout"])
+                    _, first = table.rows(layout["header_row"])
+                    _require(table.model_dump(mode="json") == layout["table_layout"])
+                    _require(first + layout["rows"] - 1 <= 1_048_576)
+                    if table.data_end_row is not None:
+                        _require(layout["rows"] == table.data_end_row - first + 1)
+                except (TypeError, ValueError):
+                    _require(False)
             selected.append(name)
         _require(tuple(selected) == tuple(n for n in ordered_names if n in selected))
         _require(sum(item["rows"] for item in worksheet["sources"]) == worksheet["rows"])

@@ -23,6 +23,7 @@ from exceltrust.orchestration.workbook_evidence import (
     REQUIRED_VALIDATION_CHECKS,
     WorkbookProcessingOutcome,
 )
+from exceltrust.orchestration.worksheet_layout import TableLayout, read_advanced_table
 from exceltrust.transformations.merging import DataMerger, MergeResult
 from exceltrust.transformations.batch_harmonisation import (
     BatchHarmoniser,
@@ -61,8 +62,10 @@ class BatchSourceEvidence:
     header_row: int
     checks: tuple[tuple[str, str, str], ...]
 
+    table_layout: TableLayout | None = None
+
     @classmethod
-    def capture(cls, item: MergeInput, sheet_name: str, header_row: int, data):
+    def capture(cls, item: MergeInput, sheet_name: str, header_row: int, data, table_layout=None):
         outcome = item.outcome
         return cls(
             item.source_file, sheet_name, outcome.destination.name,
@@ -71,6 +74,7 @@ class BatchSourceEvidence:
             len(data), tuple(data.columns), header_row,
             tuple((check.check_name, check.status.value, check.severity.value)
                   for check in outcome.validation_results),
+            table_layout,
         )
 
 
@@ -172,7 +176,10 @@ class BatchMergeProcessor:
         sheet_name: str,
         header_row: int,
         remaining_cells: int,
+        table_layout: TableLayout | None = None,
     ) -> pd.DataFrame:
+        if table_layout is not None:
+            return read_advanced_table(candidate, sheet_name, header_row, table_layout, remaining_cells)
         workbook = load_workbook(candidate, read_only=True, data_only=False, keep_links=False)
         try:
             if sheet_name not in workbook.sheetnames:
@@ -276,6 +283,8 @@ class BatchMergeProcessor:
         output_name: str = "merged.xlsx",
         harmonisation: HarmonisationPlan | None = None,
         source_layouts: Mapping[str, tuple[str, int]] | None = None,
+        table_layout: TableLayout | None = None,
+        source_table_layouts: Mapping[str, TableLayout | None] | None = None,
     ) -> BatchMergeArtifact:
         """Stage a merged workbook only after every input and output is verified."""
         if not isinstance(sheet_name, str) or not sheet_name.strip():
@@ -289,7 +298,8 @@ class BatchMergeProcessor:
         if not items:
             _refuse("No validated merge inputs supplied.")
         layouts = dict(source_layouts or {})
-        if not set(layouts).issubset(item.source_file for item in items):
+        table_layouts = dict(source_table_layouts or {})
+        if not (set(layouts) | set(table_layouts)).issubset(item.source_file for item in items):
             _refuse("Layout override refers to an unknown input.")
         for selected_sheet, selected_header in layouts.values():
             if not isinstance(selected_sheet, str) or not selected_sheet.strip():
@@ -316,14 +326,23 @@ class BatchMergeProcessor:
             selected_sheet, selected_header = layouts.get(
                 item.source_file, (sheet_name, header_row)
             )
-            data = self._read(candidate, selected_sheet, selected_header, remaining)
+            selected_layout = table_layouts.get(item.source_file, table_layout)
+            if selected_layout is not None:
+                if not isinstance(selected_layout, TableLayout):
+                    _refuse("Invalid explicit table layout.")
+                selected_layout = TableLayout.model_validate(selected_layout.model_dump())
+                data = self._read(candidate, selected_sheet, selected_header, remaining, selected_layout)
+            else:
+                data = self._read(candidate, selected_sheet, selected_header, remaining)
             self._verify_input(workspace, item)
             total_rows += len(data)
             if total_rows + 1 > EXCEL_MAX_ROWS:
                 _refuse("Merged rows exceed the Excel row limit.")
             remaining -= len(data) * (len(data.columns) + 3)
             datasets[(item.source_file, selected_sheet)] = data
-            evidence.append(BatchSourceEvidence.capture(item, selected_sheet, selected_header, data))
+            evidence.append(BatchSourceEvidence.capture(
+                item, selected_sheet, selected_header, data, selected_layout
+            ))
 
         if harmonisation is None:
             column_mappings = strict_column_mappings(datasets)

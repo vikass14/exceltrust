@@ -127,7 +127,10 @@ def verify_batch_inputs(
     output_indices = {name: index for index, name in enumerate(columns)}
     for item, entry in zip(items, evidence, strict=True):
         path = reader._verify_input(workspace, item)
-        data = reader._read(path, entry.source_sheet, entry.header_row, remaining)
+        if entry.table_layout is None:
+            data = reader._read(path, entry.source_sheet, entry.header_row, remaining)
+        else:
+            data = reader._read(path, entry.source_sheet, entry.header_row, remaining, entry.table_layout)
         if tuple(data.columns) != entry.input_headers or len(data) != entry.input_rows:
             _fail("Input worksheet shape no longer matches merge evidence.")
         remaining -= len(data) * (len(data.columns) + 3)
