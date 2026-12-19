@@ -27,6 +27,16 @@ if TYPE_CHECKING:
 _VERSION = "1"
 _STATES = frozenset({"prepared", "attempting", "verified", "uncertain"})
 
+DERIVED_TARGETS = {
+    "merged": ("merged_outputs", "merged.xlsx"),
+    "duplicates": ("duplicates_outputs", "duplicates.xlsx"),
+    "long": ("long_outputs", "long.xlsx"),
+    "schema": ("schema_outputs", "schema.xlsx"),
+    "mapping": ("reports", "MappingReport.xlsx"),
+    "notes": ("reports", "NotesSummary.xlsx"),
+    "processing": ("reports", "ProcessingSummary.xlsx"),
+}
+
 
 def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
@@ -87,6 +97,24 @@ class CloudMutationIntent:
     folder_parent_id: str | None = field(default=None, repr=False)
     folder_name: str | None = field(default=None, repr=False)
     folder_role: str | None = None
+    # Only derived artifacts carry a complete ordered set of sources.
+    sources: tuple[JournalSource, ...] = field(default=(), repr=False)
+    batch_plan_hash: str | None = None
+    artifact_role: str | None = None
+
+    @property
+    def contributing_sources(self) -> tuple[JournalSource, ...]:
+        return self.sources if self.kind == "derived_file" else (self.source,)
+
+    @property
+    def lineage_checksum(self) -> str:
+        if self.kind == "derived_file":
+            return _digest(_json({
+                "sources": [asdict(source) for source in self.sources],
+                "batch_plan_hash": self.batch_plan_hash,
+                "artifact_role": self.artifact_role,
+            }))
+        return self.source.sha256
 
     @classmethod
     def for_plan(cls, plan: CloudPublicationPlan) -> CloudMutationIntent:
@@ -147,13 +175,19 @@ class CloudJournalRecord:
             "updated_at": self.updated_at,
             "expected_checksum": self.intent.expected_checksum,
             "expected_size_bytes": self.intent.expected_size,
+            **({
+                "artifact_role": self.intent.artifact_role,
+                "source_count": len(self.intent.sources),
+                "batch_plan_hash": self.intent.batch_plan_hash,
+                "lineage_checksum": self.intent.lineage_checksum,
+            } if self.intent.kind == "derived_file" else {}),
         }
 
 
 def _validate_intent(intent: CloudMutationIntent) -> None:
     if (
         not isinstance(intent, CloudMutationIntent)
-        or intent.kind not in {"file", "folder"}
+        or intent.kind not in {"file", "folder", "derived_file"}
         or not all(_valid_id(v) for v in (intent.operation_id, intent.drive_id, intent.parent_id))
     ):
         raise CheckpointError("Invalid cloud mutation identity.")
@@ -161,6 +195,10 @@ def _validate_intent(intent: CloudMutationIntent) -> None:
         validate_folder_name(intent.name)
     except Exception:
         raise CheckpointError("Invalid cloud mutation target name.") from None
+    if intent.kind != "derived_file" and (
+        intent.sources != () or intent.batch_plan_hash is not None or intent.artifact_role is not None
+    ):
+        raise CheckpointError("Unexpected batch evidence on legacy mutation.")
     if intent.kind == "folder":
         if (
             intent.folder_role not in {"root", "child"}
@@ -176,22 +214,45 @@ def _validate_intent(intent: CloudMutationIntent) -> None:
         ):
             raise CheckpointError("Child folder intent lacks verified parent evidence.")
         return
-    source = intent.source
+    if intent.kind == "derived_file":
+        if (
+            intent.source is not None
+            or type(intent.sources) is not tuple or not intent.sources
+            or not _checksum(intent.batch_plan_hash)
+            or intent.artifact_role not in DERIVED_TARGETS
+            or (intent.folder_name, intent.name) != DERIVED_TARGETS[intent.artifact_role]
+        ):
+            raise CheckpointError("Incomplete derived publication lineage.")
+    sources = intent.contributing_sources
     if (
-        not isinstance(source, JournalSource)
-        or intent.folder_role is not None
-        or source.provider not in {"onedrive", "sharepoint"}
-        or not all(_valid_id(v) for v in (source.drive_id, source.item_id, intent.folder_parent_id))
-        or not _text(source.etag) or not _text(source.name)
-        or "/" in source.name or "\\" in source.name
-        or not _checksum(source.sha256) or not _size(source.size_bytes)
+        intent.folder_role is not None
+        or not _valid_id(intent.folder_parent_id)
         or not _checksum(intent.expected_checksum) or not _size(intent.expected_size)
         or not _text(intent.folder_name)
         or Path(intent.name).suffix.lower() != ".xlsx"
         or intent.parent_id == intent.folder_parent_id
-        or (source.drive_id == intent.drive_id and source.item_id == intent.parent_id)
     ):
         raise CheckpointError("Incomplete file publication evidence.")
+    identities = set()
+    providers = set()
+    for source in sources:
+        if (
+            not isinstance(source, JournalSource)
+            or source.provider not in {"onedrive", "sharepoint"}
+            or not all(_valid_id(v) for v in (source.drive_id, source.item_id))
+            or not _text(source.etag) or not _text(source.name)
+            or "/" in source.name or chr(92) in source.name
+            or not _checksum(source.sha256) or not _size(source.size_bytes)
+            or (source.drive_id == intent.drive_id and source.item_id == intent.parent_id)
+        ):
+            raise CheckpointError("Incomplete original source evidence.")
+        identity = (source.drive_id, source.item_id)
+        if identity in identities:
+            raise CheckpointError("Duplicate contributing source.")
+        identities.add(identity)
+        providers.add(source.provider)
+    if len(providers) != 1:
+        raise CheckpointError("Mixed source providers are unsupported.")
     try:
         validate_folder_name(intent.folder_name)
     except Exception:
@@ -213,13 +274,15 @@ def _validate_receipt(intent: CloudMutationIntent, receipt: CloudMutationReceipt
         if any(v is not None for v in (receipt.etag, receipt.sha256, receipt.size_bytes, receipt.source_checksum)):
             raise CheckpointError("Unexpected folder receipt evidence.")
         return
-    source = intent.source
     if (
         not _text(receipt.etag)
         or receipt.sha256 != intent.expected_checksum
         or not _size(receipt.size_bytes) or receipt.size_bytes != intent.expected_size
-        or receipt.source_checksum != source.sha256
-        or (receipt.drive_id == source.drive_id and receipt.item_id == source.item_id)
+        or receipt.source_checksum != intent.lineage_checksum
+        or any(
+            receipt.drive_id == source.drive_id and receipt.item_id == source.item_id
+            for source in intent.contributing_sources
+        )
     ):
         raise CheckpointError("File receipt differs from validated publication evidence.")
 
@@ -361,6 +424,10 @@ class CloudPublicationJournal:
         data = payload["intent"]
         if data["source"] is not None:
             data["source"] = JournalSource(**data["source"])
+        if "sources" in data:
+            if not isinstance(data["sources"], list):
+                raise CheckpointError("Invalid batch source evidence.")
+            data["sources"] = tuple(JournalSource(**source) for source in data["sources"])
         intent = CloudMutationIntent(**data)
         _validate_intent(intent)
         receipt = CloudMutationReceipt(**payload["receipt"]) if payload["receipt"] is not None else None
@@ -401,11 +468,41 @@ class CloudPublicationJournal:
                 or parent.receipt.name != intent.folder_name
             ):
                 raise CheckpointError("Cloud journal parent evidence is invalid.")
+        self._validate_batch_records(tuple(records.values()))
         return records
 
     @staticmethod
+    def _validate_batch_records(records) -> None:
+        derived = [r for r in records if r.intent.kind == "derived_file"]
+        if not derived:
+            return
+        values = [r for r in records if r.intent.kind == "file"]
+        first = derived[0].intent
+        original_sources = [r.intent.source for r in values]
+        if (
+            len(original_sources) != len(first.sources)
+            or any(r.status != "verified" for r in values)
+            or set(original_sources) != set(first.sources)
+        ):
+            raise CheckpointError("Derived lineage does not cover every verified values-only file.")
+        roles = set()
+        for record in derived:
+            intent = record.intent
+            if (
+                intent.sources != first.sources or intent.batch_plan_hash != first.batch_plan_hash
+                or intent.artifact_role in roles
+            ):
+                raise CheckpointError("Conflicting derived batch evidence.")
+            roles.add(intent.artifact_role)
+
+    @staticmethod
     def _body(record: CloudJournalRecord) -> tuple[str, str]:
-        body = _json(asdict(record))
+        data = asdict(record)
+        # Preserve the previous on-disk representation for legacy operations.
+        if record.intent.kind != "derived_file":
+            for key in ("sources", "batch_plan_hash", "artifact_role"):
+                del data["intent"][key]
+        body = _json(data)
         return body, _digest(body)
 
     @staticmethod
@@ -442,6 +539,7 @@ class CloudPublicationJournal:
                 ):
                     raise CheckpointError("Target folder lacks a verified durable receipt.")
             record = CloudJournalRecord(intent, "prepared", _now())
+            self._validate_batch_records((*records.values(), record))
             db.execute(
                 "INSERT INTO operations VALUES (?, ?, ?, ?)",
                 (intent.operation_id, intent.target_key, *self._body(record)),

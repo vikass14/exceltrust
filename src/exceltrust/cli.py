@@ -462,6 +462,46 @@ def publish_cloud(
         console.print("[green]All discovered workbooks published with verified receipts.[/green]")
 
 
+@app.command("publish-cloud-batch")
+def publish_cloud_batch(
+    config: Path = typer.Option(..., "--config"),
+    batch_plan: Path = typer.Option(..., "--batch-plan"),
+    confirm_publication: bool = typer.Option(False, "--confirm-publication"),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Publish a fully validated batch and all seven derived artifacts."""
+    if confirm_publication is not True:
+        _cloud_error("Explicit publication confirmation is required.", "ConfirmationRequired", json_output)
+    try:
+        from exceltrust.orchestration.cloud_batch_plan import load_batch_plan
+        from exceltrust.orchestration.cloud_batch_execution import CloudBatchPublicationExecutor
+
+        result = CloudBatchPublicationExecutor(load_config(config)).run(
+            load_batch_plan(batch_plan), confirm_publication=True,
+        )
+        fields = (
+            "execution_mode", "run_id", "configuration_hash", "batch_plan_hash",
+            "passed", "run_status", "discovered_files", "validated_files",
+            "published_values_files", "published_derived_files", "expected_derived_files",
+            "workspace_cleanup_verified", "journal_completed", "reconciliation_required",
+            "failure_stage", "error_type",
+        )
+        summary = {key: result[key] for key in fields}
+    except Exception as exc:
+        _cloud_error("Cloud batch execution failed.", type(exc).__name__, json_output)
+    if json_output:
+        typer.echo(json.dumps(summary, allow_nan=False))
+    else:
+        table = Table(title="ExcelTrust Cloud Batch Publication")
+        table.add_column("Metric")
+        table.add_column("Value")
+        for key, value in summary.items():
+            table.add_row(key.replace("_", " ").title(), str(value))
+        console.print(table)
+    if summary["passed"] is not True:
+        raise typer.Exit(code=2)
+
+
 @app.command("recover-cloud")
 def recover_cloud(
     config: Path = typer.Option(..., "--config", help="Configuration locating the private run store."),

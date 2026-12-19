@@ -57,7 +57,7 @@ class CloudRecoveryInspector:
                         if verify_folder(expected) == expected:
                             action = "skip"
                             reason = "Recorded folder identity re-verified; no mutation required."
-                    elif intent.kind == "file" and verify_file is not None and verify_source is not None:
+                    elif intent.kind in {"file", "derived_file"} and verify_file is not None and verify_source is not None:
                         expected = RemoteFileExpectation(
                             RemoteFolderIdentity(
                                 intent.drive_id, intent.parent_id, intent.folder_parent_id, intent.folder_name,
@@ -65,7 +65,7 @@ class CloudRecoveryInspector:
                             receipt.item_id, receipt.name, receipt.etag,
                             receipt.size_bytes, receipt.sha256,
                         )
-                        if verify_source(intent.source) is True:
+                        if all(verify_source(source) is True for source in intent.contributing_sources):
                             evidence = verify_file(expected)
                             if (
                                 isinstance(evidence, RemoteVerificationEvidence)
@@ -73,10 +73,14 @@ class CloudRecoveryInspector:
                                 and evidence.sha256 == expected.sha256
                                 and evidence.size_bytes == expected.size_bytes
                                 and evidence.cleanup_verified is True
-                                and verify_source(intent.source) is True
+                                and all(verify_source(source) is True for source in intent.contributing_sources)
                             ):
                                 action = "skip"
-                                reason = "Recorded file and original source re-verified; no mutation required."
+                                reason = (
+                                    "Recorded derived file and all original sources re-verified; no mutation required."
+                                    if intent.kind == "derived_file" else
+                                    "Recorded file and original source re-verified; no mutation required."
+                                )
                 except Exception:
                     reason = "Recorded remote evidence could not be re-verified."
             decisions.append(CloudRecoveryDecision(intent.operation_id, intent.kind, record.status, action, reason))
