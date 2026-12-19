@@ -178,6 +178,69 @@ class TestCloudMultiBatchPublication(TestCase):
         self.assertEqual(self.connector.originals, originals)
         return result
 
+    def approved_cloud_rehearsal(self):
+        from exceltrust.orchestration.assessment_evidence import AssessmentEvidence, approve_evidence
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        result = WorkbookCompatibilityAssessor(
+            self.config, connector_factory=lambda config: self.connector
+        ).run(MultiWorksheetPlan.model_validate(self.payload), rehearse=True, capture_approval_evidence=True)
+        self.assertTrue(result["passed"], result)
+        self.assertFalse(self.connector.operations)
+        self.assertFalse((self.root / "cloud-publications").exists())
+        evidence = AssessmentEvidence.model_validate(result["approval_evidence"])
+        return approve_evidence(evidence, expected_sha256=evidence.fingerprint(), confirm=True)
+
+    def run_approved_cloud(self, approval):
+        return CloudMultiBatchPublicationExecutor(
+            self.config, connector_factory=lambda config: self.connector
+        ).run(MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+
+    def test_approval_cloud_success_and_durable_reference(self):
+        approval = self.approved_cloud_rehearsal()
+        result = self.run_approved_cloud(approval)
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["approval_verified"])
+        self.assertEqual(result["multi_batch"]["approval"], approval.reference())
+        journal = self.connector.journal()
+        self.assertEqual(journal.multi_batch_summary()["approval"], approval.reference())
+
+    def test_approval_cloud_changed_etag_refused_before_mutations(self):
+        approval = self.approved_cloud_rehearsal()
+        self.connector.sources[0].etag = "new-version"
+        result = self.run_approved_cloud(approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(self.connector.operations)
+
+    def test_approval_cloud_changed_destination_refused_before_mutations(self):
+        approval = self.approved_cloud_rehearsal()
+        self.connector.output_parent_id = "other-anchor"
+        result = self.run_approved_cloud(approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(self.connector.operations)
+
+    def test_approval_cloud_source_set_changes_after_staging(self):
+        approval = self.approved_cloud_rehearsal()
+        first = deepcopy(self.connector.sources)
+        changed = deepcopy(self.connector.sources)
+        changed[0].etag = "new-after-stage"
+        with patch.object(self.connector, "list_files", side_effect=[first, changed]):
+            result = self.run_approved_cloud(approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(self.connector.operations)
+
+    def test_approval_cloud_close_failure_has_no_evidence(self):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        self.connector.close_failure = True
+        result = WorkbookCompatibilityAssessor(
+            self.config, connector_factory=lambda config: self.connector
+        ).run(MultiWorksheetPlan.model_validate(self.payload), rehearse=True, capture_approval_evidence=True)
+        self.assertFalse(result["passed"])
+        self.assertNotIn("approval_evidence", result)
+        self.assertFalse(self.connector.operations)
+
     def test_compatibility_rehearsal_cloud_no_mutations(self):
         from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
         originals = deepcopy(self.connector.originals)

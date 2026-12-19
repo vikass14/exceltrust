@@ -13,6 +13,9 @@ from uuid import uuid4
 from exceltrust.connectors.remote_folders import plan_output_folder_name
 from exceltrust.exceptions import CheckpointError, PipelineError, RemoteVerificationError
 from exceltrust.governance.retention import TemporaryWorkspace
+from exceltrust.orchestration.assessment_evidence import (
+    checked_approval, cloud_destination_fingerprint, cloud_source_fingerprint, PublicationApproval,
+)
 from exceltrust.orchestration.batch_merge import MergeInput
 from exceltrust.orchestration.cloud_batch_execution import AcceptedSource
 from exceltrust.orchestration.cloud_folder_publication import CloudFolderPublisher
@@ -145,7 +148,8 @@ class CloudMultiBatchPublicationExecutor(CloudPublicationExecutor):
                 pass  # a durable attempting record is already a blocker
             raise
 
-    def run(self, plan: MultiWorksheetPlan, *, confirm_publication: bool = False) -> dict:
+    def run(self, plan: MultiWorksheetPlan, *, confirm_publication: bool = False,
+            approval: PublicationApproval | None = None) -> dict:
         if confirm_publication is not True:
             raise PipelineError("Explicit cloud multi-batch publication confirmation is required.")
         if not isinstance(plan, MultiWorksheetPlan):
@@ -154,6 +158,8 @@ class CloudMultiBatchPublicationExecutor(CloudPublicationExecutor):
         self._check_publication_configuration()
         configuration_hash = self.config.configuration_hash()
         plan_hash = plan.fingerprint()
+        approval = checked_approval(approval, configuration_hash, plan_hash, self.config.source.type.value)
+        approval_verified = False
         run_id = uuid4().hex
         root = self._workspace_root()
         expected_artifacts = sum(6 + bool(sheet.long_id_columns) for sheet in plan.worksheets)
@@ -228,6 +234,29 @@ class CloudMultiBatchPublicationExecutor(CloudPublicationExecutor):
                                         artifact.verify(workspace)
 
                             verify_batch()
+                            if approval is not None:
+                                failure_stage = "approval_verification"
+                                approval.require_current(self.config.configuration_hash(), plan.fingerprint(),
+                                                         source_type=self.config.source.type.value)
+                                # Rediscover immediately before authorising writes, not just
+                                # rechecking each original item in isolation.
+                                current = {(source.drive_id, source.remote_item_id, source.name,
+                                            source.etag, source.size_bytes)
+                                           for source in self.runtime.discover()}
+                                expected = {(item.evidence.drive_id, item.evidence.item_id,
+                                             item.evidence.name, item.evidence.etag, item.evidence.size_bytes)
+                                            for item in accepted}
+                                if current != expected:
+                                    raise PipelineError("Approved remote source set changed.")
+                                approval.require_inputs(source_set_hash=cloud_source_fingerprint(accepted),
+                                                        destination_binding_hash=cloud_destination_fingerprint(connector),
+                                                        staged=staged, source_count=len(accepted))
+                                manifest["approval"] = approval.reference()
+                                expected_targets(manifest)
+                                verify_batch()
+                                approval.require_current(self.config.configuration_hash(), plan.fingerprint(),
+                                                         source_type=self.config.source.type.value)
+                                approval_verified = True
                             failure_stage = "publication"
                             allocation_started = True
                             journal = store.create(run_id, configuration_hash, multi_manifest=manifest)
@@ -309,4 +338,7 @@ class CloudMultiBatchPublicationExecutor(CloudPublicationExecutor):
             "workspace_cleanup_verified": cleanup_verified, "journal_completed": completed,
             "reconciliation_required": review, "failure_stage": failure_stage, "error_type": error_type,
             "multi_batch": manifest_summary,
+            **({"approval_verified": approval_verified,
+                "approval": approval.reference() if approval_verified else None}
+               if approval is not None else {}),
         }

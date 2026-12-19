@@ -42,7 +42,15 @@ def expected_targets(manifest: dict) -> dict:
         _checksum, _size, _valid_id, _text, _validate_intent,
     )
 
-    _keys(manifest, "version batch_plan_hash drive_id anchor_id root_name values worksheets")
+    keys = "version batch_plan_hash drive_id anchor_id root_name values worksheets"
+    _require(type(manifest) is dict)
+    _keys(manifest, keys + " approval" if "approval" in manifest else keys)
+    if "approval" in manifest:
+        approval = manifest["approval"]
+        _keys(approval, "approval_id approval_sha256 assessment_run_id assessment_sha256")
+        _require(all(isinstance(approval[key], str) and re.fullmatch(r"[0-9a-f]{32}", approval[key])
+                     for key in ("approval_id", "assessment_run_id")))
+        _require(all(_checksum(approval[key]) for key in ("approval_sha256", "assessment_sha256")))
     _require(type(manifest["version"]) is int and manifest["version"] == 1)
     _require(_checksum(manifest["batch_plan_hash"]))
     drive, anchor, root = manifest["drive_id"], manifest["anchor_id"], manifest["root_name"]
@@ -215,6 +223,7 @@ def summary(manifest: dict, records) -> dict:
     observed = validate_records(manifest, records)
     return {
         "batch_plan_hash": manifest["batch_plan_hash"],
+        **({"approval": dict(manifest["approval"])} if "approval" in manifest else {}),
         "expected_operations": len(targets),
         "missing_operations": len(targets) - len(observed),
         "worksheets": [

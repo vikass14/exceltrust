@@ -114,6 +114,129 @@ class TestMultiWorksheetPipeline(TestCase):
         self.assertFalse(list((self.root / "work").glob("run_*")))
         return result
 
+    def approved_rehearsal(self, *, allow_warnings=False):
+        from exceltrust.orchestration.assessment_evidence import AssessmentEvidence, approve_evidence
+        report = self.assess(rehearse=True, capture_approval_evidence=True)
+        self.assertTrue(report["passed"], report)
+        evidence = AssessmentEvidence.model_validate(report["approval_evidence"])
+        self.assertNotIn(".xlsx", evidence.model_dump_json())
+        self.assertNotIn("Synthetic note", evidence.model_dump_json())
+        return approve_evidence(evidence, expected_sha256=evidence.fingerprint(), confirm=True,
+                                accept_rule_warnings=allow_warnings)
+
+    def test_approval_local_success_and_manifest(self):
+        approval = self.approved_rehearsal()
+        result = LocalMultiBatchExecutor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["approval_verified"])
+        manifest = json.loads((Path(result["output_directory"]) / "BatchManifest.json").read_text())
+        self.assertEqual(manifest["approval"], approval.reference())
+
+    def test_approval_refuses_source_content_change(self):
+        approval = self.approved_rehearsal()
+        path = self.source / "source_1.xlsx"
+        book = load_workbook(path)
+        book["Orders"]["B2"] = 11
+        book.save(path)
+        book.close()
+        result = LocalMultiBatchExecutor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(list(self.target.iterdir()))
+
+    def test_approval_refuses_expiry_during_staging(self):
+        from datetime import datetime
+        from exceltrust.orchestration import assessment_evidence as module
+        from exceltrust.orchestration.multi_worksheet import MultiWorksheetStager
+        approval = self.approved_rehearsal()
+        before = datetime.fromisoformat(approval.approved_at)
+        after = datetime.fromisoformat(approval.expires_at)
+        real = MultiWorksheetStager.stage
+        with patch.object(module, "_now", return_value=before) as clock:
+            def expire(stager, *args, **kwargs):
+                result = real(stager, *args, **kwargs)
+                clock.return_value = after
+                return result
+            with patch.object(MultiWorksheetStager, "stage", expire):
+                result = LocalMultiBatchExecutor(self.config).run(
+                    MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(list(self.target.iterdir()))
+
+    def test_approval_refuses_replaced_destination(self):
+        approval = self.approved_rehearsal()
+        self.target.rename(self.root / "previous_outputs")
+        self.target.mkdir()
+        result = LocalMultiBatchExecutor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), confirm_publication=True, approval=approval)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "approval_verification")
+        self.assertFalse(list(self.target.iterdir()))
+
+    def test_approval_refuses_changed_plan_before_processing(self):
+        approval = self.approved_rehearsal()
+        self.payload["worksheets"][0]["validation_rules"]["rules"][0]["maximum"] = 99
+        with self.assertRaises(PipelineError):
+            LocalMultiBatchExecutor(self.config).run(MultiWorksheetPlan.model_validate(self.payload),
+                                                     confirm_publication=True, approval=approval)
+        self.assertFalse(list(self.target.iterdir()))
+
+    def test_approval_requires_full_rehearsal_and_failed_run_has_no_evidence(self):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        with self.assertRaises(PipelineError):
+            WorkbookCompatibilityAssessor(self.config).run(
+                MultiWorksheetPlan.model_validate(self.payload), capture_approval_evidence=True)
+        self.payload["worksheets"][0]["validation_rules"]["rules"][0]["maximum"] = 1
+        result = self.assess(rehearse=True, capture_approval_evidence=True)
+        self.assertFalse(result["passed"])
+        self.assertNotIn("approval_evidence", result)
+
+    def test_approval_cleanup_failure_has_no_evidence(self):
+        from exceltrust.governance.retention import TemporaryWorkspace
+        original = TemporaryWorkspace.__exit__
+        def fail(workspace, *args):
+            original(workspace, *args)
+            raise OSError("Synthetic cleanup failure")
+        with patch.object(TemporaryWorkspace, "__exit__", fail):
+            result = self.assess(rehearse=True, capture_approval_evidence=True)
+        self.assertFalse(result["passed"])
+        self.assertNotIn("approval_evidence", result)
+
+    @skipUnless(all(find_spec(n) for n in ("typer", "rich", "requests", "msal")),
+                "Full CLI dependencies unavailable")
+    def test_approval_cli_end_to_end(self):
+        from typer.testing import CliRunner
+        import yaml
+        from exceltrust.cli import app
+        folder = self.root / "evidence"
+        folder.mkdir(mode=0o700)
+        config = self.root / "config.yaml"
+        config.write_text(yaml.safe_dump(self.config.model_dump(mode="json")), encoding="utf-8")
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps(self.payload), encoding="utf-8")
+        evidence, approval = folder / "evidence.json", folder / "approval.json"
+        runner = CliRunner()
+        arguments = ["--config", str(config), "--batch-plan", str(plan), "--json"]
+        assessment = runner.invoke(app, ["assess-workbooks", *arguments, "--rehearse",
+                                         "--evidence-out", str(evidence)])
+        self.assertEqual(assessment.exit_code, 0, assessment.output)
+        digest = json.loads(assessment.output)["evidence_sha256"]
+        reviewed = runner.invoke(app, ["approve-assessment", "--evidence", str(evidence),
+                                       "--evidence-sha256", digest, "--approval-out", str(approval),
+                                       "--confirm-approval", "--json"])
+        self.assertEqual(reviewed.exit_code, 0, reviewed.output)
+        approval_hash = json.loads(reviewed.output)["approval_sha256"]
+        refused = runner.invoke(app, ["run-local-multi-batch", *arguments, "--confirm-publication",
+                                      "--approval", str(approval)])
+        self.assertEqual(refused.exit_code, 1, refused.output)
+        accepted = runner.invoke(app, ["run-local-multi-batch", *arguments, "--confirm-publication",
+                                       "--approval", str(approval), "--approval-sha256", approval_hash])
+        self.assertEqual(accepted.exit_code, 0, accepted.output)
+        self.assertTrue(json.loads(accepted.output)["approval_verified"])
+
     def test_compatibility_structural_read_only(self):
         with patch("exceltrust.orchestration.workbook_compatibility.MultiWorksheetStager.stage") as stage:
             result = self.assess()

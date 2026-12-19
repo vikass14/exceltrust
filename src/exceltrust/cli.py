@@ -507,17 +507,20 @@ def publish_cloud_multi_batch(
     config: Path = typer.Option(..., "--config", help="Cloud pipeline configuration."),
     batch_plan: Path = typer.Option(..., "--batch-plan", help="Multi-worksheet JSON plan."),
     confirm_publication: bool = typer.Option(False, "--confirm-publication"),
+    approval: Path | None = typer.Option(None, "--approval", help="Private rehearsal approval JSON."),
+    approval_sha256: str | None = typer.Option(None, "--approval-sha256", help="Independently retained approval SHA-256."),
     json_output: bool = typer.Option(False, "--json"),
 ):
     """Publish all verified worksheet output sets using a durable complete-run manifest."""
     if confirm_publication is not True:
         _cloud_error("Explicit publication confirmation is required.", "ConfirmationRequired", json_output)
     try:
+        verified_approval = _publication_approval(approval, approval_sha256)
         from exceltrust.orchestration.cloud_multi_batch_execution import CloudMultiBatchPublicationExecutor
         from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
 
         result = CloudMultiBatchPublicationExecutor(load_config(config)).run(
-            load_multi_worksheet_plan(batch_plan), confirm_publication=True,
+            load_multi_worksheet_plan(batch_plan), confirm_publication=True, approval=verified_approval,
         )
     except Exception as exc:
         _cloud_error("Cloud multi-batch execution failed.", type(exc).__name__, json_output)
@@ -629,6 +632,8 @@ def run_local_multi_batch(
     config: Path = typer.Option(..., "--config", help="Local pipeline configuration."),
     batch_plan: Path = typer.Option(..., "--batch-plan", help="Multi-worksheet JSON plan."),
     confirm_publication: bool = typer.Option(False, "--confirm-publication"),
+    approval: Path | None = typer.Option(None, "--approval", help="Private rehearsal approval JSON."),
+    approval_sha256: str | None = typer.Option(None, "--approval-sha256", help="Independently retained approval SHA-256."),
     json_output: bool = typer.Option(False, "--json"),
 ):
     """Validate and publish separate output sets for configured local worksheets."""
@@ -639,8 +644,9 @@ def run_local_multi_batch(
     from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
 
     try:
+        verified_approval = _publication_approval(approval, approval_sha256)
         result = LocalMultiBatchExecutor(load_config(config)).run(
-            load_multi_worksheet_plan(batch_plan), confirm_publication=confirm_publication,
+            load_multi_worksheet_plan(batch_plan), confirm_publication=confirm_publication, approval=verified_approval,
         )
     except Exception as exc:
         _cloud_error("Local multi-batch execution failed.", type(exc).__name__, json_output)
@@ -819,25 +825,82 @@ def assess_workbooks(
     include_plan_labels: bool = typer.Option(
         False, "--include-plan-labels", help="Show configured workbook/sheet/column labels; use privately."
     ),
+    evidence_out: Path | None = typer.Option(None, "--evidence-out", help="New private approval evidence JSON; requires rehearsal."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured assessment evidence."),
 ):
     """Check actual workbook compatibility without publishing or writing a run journal."""
     from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
     from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+    from exceltrust.orchestration.assessment_evidence import (
+        AssessmentEvidence, require_separate_evidence_path, write_record,
+    )
     try:
-        report = WorkbookCompatibilityAssessor(load_config(config)).run(
+        configuration = load_config(config)
+        if evidence_out is not None:
+            if not rehearse:
+                raise ValueError("Approval evidence requires rehearsal.")
+            path = require_separate_evidence_path(configuration, evidence_out)
+            if path.exists():
+                raise ValueError("Evidence file already exists.")
+        report = WorkbookCompatibilityAssessor(configuration).run(
             load_multi_worksheet_plan(batch_plan), rehearse=rehearse,
-            include_plan_labels=include_plan_labels,
+            include_plan_labels=include_plan_labels, capture_approval_evidence=evidence_out is not None,
         )
+        if report["passed"] and evidence_out is not None:
+            evidence = AssessmentEvidence.model_validate(report.pop("approval_evidence"))
+            report["evidence_sha256"] = write_record(evidence, evidence_out)
+            report["evidence_written"] = True
     except Exception as exc:
         _cloud_error("Workbook assessment failed.", type(exc).__name__, json_output)
     if json_output:
         typer.echo(json.dumps(report, allow_nan=False))
     else:
         _print_compatibility(report)
+        if report.get("evidence_written"):
+            console.print("Assessment evidence SHA-256:", report["evidence_sha256"])
     if not report["passed"]:
         raise typer.Exit(code=2)
 
+
+
+def _publication_approval(path: Path | None, digest: str | None):
+    from exceltrust.orchestration.assessment_evidence import load_approval
+    if (path is None) != (digest is None):
+        raise ValueError("Both approval record and independently retained digest are required.")
+    return None if path is None else load_approval(path, digest)
+
+
+@app.command("approve-assessment")
+def approve_assessment(
+    evidence: Path = typer.Option(..., "--evidence", help="Successful staging assessment evidence JSON."),
+    evidence_sha256: str = typer.Option(..., "--evidence-sha256", help="Independently retained assessment SHA-256."),
+    approval_out: Path = typer.Option(..., "--approval-out", help="New private approval JSON."),
+    confirm: bool = typer.Option(False, "--confirm-approval", help="Confirm review of the assessment."),
+    accept_rule_warnings: bool = typer.Option(False, "--accept-rule-warnings"),
+    validity_hours: int = typer.Option(2, "--validity-hours", min=1, max=24),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Record explicit review of a checksum-pinned successful rehearsal."""
+    from exceltrust.orchestration.assessment_evidence import approve_evidence, load_evidence, write_record
+    if confirm is not True:
+        _cloud_error("Explicit assessment approval is required.", "ConfirmationRequired", json_output)
+    try:
+        record = approve_evidence(load_evidence(evidence, evidence_sha256),
+                                  expected_sha256=evidence_sha256, confirm=confirm,
+                                  accept_rule_warnings=accept_rule_warnings,
+                                  validity_hours=validity_hours)
+        digest = write_record(record, approval_out)
+    except Exception as exc:
+        _cloud_error("Assessment approval failed.", type(exc).__name__, json_output)
+    result = {"approval_written": True, "approval_sha256": digest,
+              "assessment_sha256": record.evidence_sha256, "approval_id": record.approval_id,
+              "expires_at": record.expires_at, "rule_warnings_accepted": record.rule_warnings_accepted,
+              "publication_attempted": False}
+    if json_output:
+        typer.echo(json.dumps(result, allow_nan=False))
+    else:
+        for key, value in result.items():
+            console.print(key.replace("_", " ").title() + ":", Text(str(value)))
 
 def main():
 

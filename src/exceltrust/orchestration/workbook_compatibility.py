@@ -17,6 +17,10 @@ from exceltrust.exceptions import PipelineError, TransformationError
 from exceltrust.governance.publication import AtomicPublisher
 from exceltrust.governance.retention import TemporaryWorkspace
 from exceltrust.models import SourceType
+from exceltrust.orchestration.assessment_evidence import (
+    cloud_destination_fingerprint, cloud_source_fingerprint, local_destination_fingerprint,
+    local_source_fingerprint, make_evidence,
+)
 from exceltrust.orchestration.batch_merge import (
     BatchMergeProcessor, MergeInput, EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS,
 )
@@ -274,7 +278,7 @@ class WorkbookCompatibilityAssessor:
         """Yield discovery, snapshot processing, verification and workspace root."""
         c = self.config
         if c.source.type == SourceType.LOCAL:
-            source, _, work = LocalMultiBatchExecutor(c)._roots()
+            source, target, work = LocalMultiBatchExecutor(c)._roots()
             identity = _directory(source)
             originals = {}
 
@@ -333,7 +337,11 @@ class WorkbookCompatibilityAssessor:
                     if _check_file(path, digest, size) != ident:
                         raise PipelineError("Original source identity changed.")
 
-            yield work, discover, prepare, process, verify
+            def destination_hash():
+                return local_destination_fingerprint(target, _directory(target))
+
+            yield (work, discover, prepare, process, verify,
+                   lambda: local_source_fingerprint(originals), destination_hash)
             return
 
         kwargs = {} if self.connector_factory is None else {"connector_factory": self.connector_factory}
@@ -391,12 +399,19 @@ class WorkbookCompatibilityAssessor:
                 if current != initial:
                     raise PipelineError("Eligible remote source set or version changed.")
 
-            yield work, discover, prepare, process, verify
+            def destination_hash():
+                return cloud_destination_fingerprint(preview.runtime.connector)
+
+            yield (work, discover, prepare, process, verify,
+                   lambda: cloud_source_fingerprint(accepted.values()), destination_hash)
 
     def run(self, plan: MultiWorksheetPlan, *, rehearse: bool = False,
-            include_plan_labels: bool = False) -> dict:
-        if type(rehearse) is not bool or type(include_plan_labels) is not bool:
+            include_plan_labels: bool = False, capture_approval_evidence: bool = False) -> dict:
+        if (type(rehearse) is not bool or type(include_plan_labels) is not bool
+                or type(capture_approval_evidence) is not bool):
             raise PipelineError("Assessment flags must be explicit booleans.")
+        if capture_approval_evidence and not rehearse:
+            raise PipelineError("Approval evidence requires a full staging rehearsal.")
         if not isinstance(plan, MultiWorksheetPlan):
             raise PipelineError("A multi-worksheet plan is required.")
         plan = MultiWorksheetPlan.model_validate(plan.model_dump(mode="python"))
@@ -415,8 +430,9 @@ class WorkbookCompatibilityAssessor:
             "failure_stage": "discovery", "error_type": None,
         }
         compatible = False
+        evidence = None
         try:
-            with self._source_session() as (root, discover, prepare, process, verify):
+            with self._source_session() as (root, discover, prepare, process, verify, source_hash, destination_hash):
                 discovered = discover()
                 names = tuple(source.name for source in discovered)
                 selection, selected = _source_set(plan, names, include_plan_labels)
@@ -426,6 +442,9 @@ class WorkbookCompatibilityAssessor:
                 else:
                     report["failure_stage"] = "source_budget"
                     prepare(discovered, plan)
+                    if capture_approval_evidence:
+                        report["failure_stage"] = "destination_binding"
+                        initial_destination_hash = destination_hash()
                     report["failure_stage"] = "workspace_initialisation"
                     main_failure = None
                     with TemporaryWorkspace(root, run_id, cleanup=True, retain_on_failure=False) as workspace:
@@ -484,6 +503,14 @@ class WorkbookCompatibilityAssessor:
                             if self.config.configuration_hash() != config_hash or plan.fingerprint() != plan_hash:
                                 raise PipelineError("Assessment configuration changed.")
                             report["original_sources_verified"] = True
+                            if compatible and capture_approval_evidence:
+                                report["failure_stage"] = "approval_evidence"
+                                if destination_hash() != initial_destination_hash:
+                                    raise PipelineError("Destination binding changed during rehearsal.")
+                                evidence = make_evidence(run_id=run_id, config=self.config, plan=plan,
+                                                         source_hash=source_hash(),
+                                                         destination_hash=initial_destination_hash,
+                                                         staged=staged, source_count=len(inputs))
                         except Exception as exc:
                             main_failure = (report["failure_stage"], exc)
                         report["failure_stage"] = "workspace_cleanup"
@@ -496,6 +523,10 @@ class WorkbookCompatibilityAssessor:
                 report["passed"] = True
                 report["assessment_status"] = "compatible"
                 report["failure_stage"] = None
+                if capture_approval_evidence:
+                    if evidence is None:
+                        raise PipelineError("Approval evidence is incomplete.")
+                    report["approval_evidence"] = evidence.model_dump(mode="json")
             else:
                 report["assessment_status"] = "incompatible"
                 report["failure_stage"] = ("worksheet_compatibility"

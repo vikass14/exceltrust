@@ -23,6 +23,9 @@ from exceltrust.governance.retention import (
 )
 from exceltrust.governance.security import validate_filename
 from exceltrust.models import SourceType
+from exceltrust.orchestration.assessment_evidence import (
+    checked_approval, local_destination_fingerprint, local_source_fingerprint, PublicationApproval,
+)
 from exceltrust.orchestration.batch_merge import MergeInput
 from exceltrust.orchestration.cloud_publisher import _check_file
 from exceltrust.orchestration.multi_worksheet import MultiWorksheetStager, verify_inputs
@@ -94,13 +97,17 @@ class LocalMultiBatchExecutor:
             raise PipelineError("Workspace must be separate from source and output roots.")
         return source, destination, work
 
-    def run(self, plan: MultiWorksheetPlan, *, confirm_publication: bool = False) -> dict:
+    def run(self, plan: MultiWorksheetPlan, *, confirm_publication: bool = False,
+            approval: PublicationApproval | None = None) -> dict:
         if confirm_publication is not True:
             raise PipelineError("Local publication must be explicitly confirmed.")
         plan = MultiWorksheetPlan.model_validate(plan.model_dump(mode="python"))
         source, target, work = self._roots()
         source_id, target_id = _directory(source), _directory(target)
         config = self.config
+        approval = checked_approval(approval, config.configuration_hash(), plan.fingerprint(),
+                                    config.source.type.value)
+        approval_verified = False
         run_id = uuid4().hex
         output = None
         phase = "discovery"
@@ -209,6 +216,18 @@ class LocalMultiBatchExecutor:
                 )
                 if self.capacity.available_bytes(target) < expected_bytes + self.capacity.policy.reserve_bytes:
                     raise PipelineError("Insufficient destination disk headroom.")
+                if approval is not None:
+                    phase = "approval_verification"
+                    approval.require_current(config.configuration_hash(), plan.fingerprint(),
+                                             source_type=config.source.type.value)
+                    check_folders()
+                    approval.require_inputs(source_set_hash=local_source_fingerprint(originals),
+                                            destination_binding_hash=local_destination_fingerprint(target, target_id),
+                                            staged=staged, source_count=len(inputs))
+                    verify_originals()
+                    approval.require_current(config.configuration_hash(), plan.fingerprint(),
+                                             source_type=config.source.type.value)
+                    approval_verified = True
                 phase = "publication"
                 prefix = config.destination.folder_prefix
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -258,6 +277,8 @@ class LocalMultiBatchExecutor:
                 "workspace_cleanup_verified": True, "worksheets": worksheet_records,
                 "artifacts": files,
             }
+            if approval_verified:
+                manifest["approval"] = approval.reference()
             payload = json.dumps(manifest, indent=2, allow_nan=False).encode("utf-8")
             if expected_bytes + len(payload) > plan.max_total_output_bytes:
                 raise PipelineError("Manifest would exceed the output budget.")
@@ -280,4 +301,7 @@ class LocalMultiBatchExecutor:
             summary.update(failure_stage=phase, error_type=type(exc).__name__)
             if summary["output_directory"] is not None:
                 summary["run_status"] = "manual_review"
+        if approval is not None:
+            summary["approval_verified"] = approval_verified
+            summary["approval"] = approval.reference() if approval_verified else None
         return summary
