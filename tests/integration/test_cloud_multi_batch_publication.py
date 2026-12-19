@@ -178,6 +178,109 @@ class TestCloudMultiBatchPublication(TestCase):
         self.assertEqual(self.connector.originals, originals)
         return result
 
+    def test_compatibility_rehearsal_cloud_no_mutations(self):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        originals = deepcopy(self.connector.originals)
+        result = WorkbookCompatibilityAssessor(
+            self.config, connector_factory=lambda config: self.connector
+        ).run(MultiWorksheetPlan.model_validate(self.payload), rehearse=True)
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["staging_verified"])
+        self.assertTrue(result["original_sources_verified"])
+        self.assertEqual(self.connector.operations, [])
+        self.assertEqual(self.connector.originals, originals)
+        self.assertTrue(self.connector.closed)
+        self.assertFalse((self.root / "cloud-publications").exists())
+
+    def test_compatibility_cloud_changed_version_refused(self):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        download = self.connector.download
+
+        def changed(source, path):
+            download(source, path)
+            source.etag = "different-version"
+
+        with patch.object(self.connector, "download", side_effect=changed):
+            result = WorkbookCompatibilityAssessor(
+                self.config, connector_factory=lambda config: self.connector
+            ).run(MultiWorksheetPlan.model_validate(self.payload))
+        self.assertFalse(result["passed"])
+        self.assertEqual(self.connector.operations, [])
+        self.assertTrue(self.connector.closed)
+
+    def test_compatibility_cloud_close_failure(self):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        self.connector.close_failure = True
+        result = WorkbookCompatibilityAssessor(
+            self.config, connector_factory=lambda config: self.connector
+        ).run(MultiWorksheetPlan.model_validate(self.payload))
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "connector_close")
+        self.assertEqual(self.connector.operations, [])
+
+    def test_advanced_layout_is_sealed_in_cloud_journal(self):
+        source = next(s for s in self.connector.sources if s.name == "first.xlsx")
+        identity = source.remote_item_id
+        book = load_workbook(BytesIO(self.connector.originals[identity]))
+        sheet = book["Orders"]
+        sheet.insert_rows(1)
+        sheet["A1"] = "ID"
+        sheet["A2"] = None
+        sheet.merge_cells("A1:A2")
+        sheet["B1"] = "Spend"
+        sheet.merge_cells("B1:C1")
+        with BytesIO() as stream:
+            book.save(stream)
+            data = stream.getvalue()
+        book.close()
+        self.connector.originals[identity] = data
+        source.size_bytes = len(data)
+        spec = self.payload["worksheets"][0]
+        spec["table_layout"] = {"header_rows": 2}
+        spec["harmonisation"]["source_mappings"]["first.xlsx"] = {
+            "Spend | January": "January", "Spend | February": "February",
+        }
+        result = self.execute()
+        self.assertTrue(result["passed"], result)
+        journal = self.connector.journal()
+        self.assertEqual(len(journal.completion_records()), 20)
+        evidence = journal._multi_manifest["worksheets"][0]["sources"]
+        self.assertEqual(evidence[0]["table_layout"]["header_rows"], 2)
+        self.assertNotIn("table_layout", evidence[1])
+        self.assertEqual(journal.multi_batch_summary()["missing_operations"], 0)
+
+    def test_compiled_profile_uses_existing_cloud_journal(self):
+        from exceltrust.orchestration.project_profiles import (
+            ProjectBindings, ProjectProfile, compile_project_profile, initialise_bindings,
+        )
+        template = deepcopy(self.payload)
+        orders, returns = template["worksheets"]
+        legacy_layout = orders.pop("source_layouts")["second.xlsx"]
+        legacy_mapping = orders["harmonisation"].pop("source_mappings")["second.xlsx"]
+        returns.pop("include_sources")
+        profile = ProjectProfile.model_validate({
+            "profile_id": "reusable_cloud_orders",
+            "roles": [{"role_id": "standard"}, {"role_id": "legacy"}],
+            "template": template,
+            "worksheet_roles": {
+                "orders": {"source_roles": ["standard", "legacy"],
+                           "role_layouts": {"legacy": legacy_layout},
+                           "role_mappings": {"legacy": legacy_mapping}},
+                "returns": {"source_roles": ["legacy"]},
+            },
+        })
+        binding = initialise_bindings(profile).model_dump(mode="json")
+        binding["sources"] = {"standard": ["first.xlsx"], "legacy": ["second.xlsx"]}
+        compiled = compile_project_profile(profile, ProjectBindings.model_validate(binding))
+        self.payload = compiled.plan.model_dump(mode="json")
+        result = self.execute()
+        self.assertTrue(result["passed"], result)
+        journal = self.connector.journal()
+        self.assertEqual(len(journal.completion_records()), 20)
+        self.assertEqual(journal._multi_manifest["batch_plan_hash"], compiled.batch_plan_hash)
+        self.assertEqual(journal._multi_manifest["worksheets"][1]["sources"][0]["source_file"],
+                         "second.xlsx")
+
     def test_success_two_worksheet_sets_and_subset_lineage(self):
         result = self.execute()
         self.assertTrue(result["passed"], result)

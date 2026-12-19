@@ -657,6 +657,188 @@ def run_local_multi_batch(
         raise typer.Exit(code=2)
 
 
+def _profile_report(report: dict, json_output: bool) -> None:
+    if json_output:
+        typer.echo(json.dumps(report, allow_nan=False))
+        return
+    console.print("Project profile:", Text(report["profile_id"]))
+    console.print("Profile SHA-256:", report["profile_sha256"])
+    if "roles" in report:
+        table = Table(title="Workbook binding requirements")
+        for heading in ("Role", "Minimum", "Maximum", "Worksheets"):
+            table.add_column(heading)
+        for role in report["roles"]:
+            table.add_row(Text(role["role_id"]), str(role["min_files"]), str(role["max_files"]),
+                          Text(", ".join(role["worksheet_ids"])))
+        console.print(table)
+        console.print("Maximum total workbooks:", report["max_sources"])
+        if report.get("binding_template_written"):
+            console.print("Binding template created. Fill each role with its actual XLSX filenames.")
+    else:
+        console.print("Bindings SHA-256:", report["bindings_sha256"])
+        console.print("Compiled batch plan SHA-256:", report["batch_plan_hash"])
+        console.print("Bound workbooks:", report["source_count"])
+        table = Table(title="Compiled worksheet selections")
+        table.add_column("Worksheet")
+        table.add_column("Source count")
+        for sheet in report["worksheets"]:
+            table.add_row(Text(sheet["worksheet_id"]), str(sheet["source_count"]))
+        console.print(table)
+        console.print("Plan written." if report["plan_written"] else "Configuration check only.")
+    console.print("Configuration only. No workbook inspection or publication performed.")
+
+
+@app.command("describe-project-profile")
+def describe_project_profile(
+    profile: Path = typer.Option(..., "--profile", help="Reusable JSON project profile."),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Inspect source-role requirements without accessing workbooks."""
+    from exceltrust.orchestration.project_profiles import (
+        ProjectProfileError, describe_profile, load_project_profile,
+    )
+    try:
+        report = describe_profile(load_project_profile(profile))
+    except ProjectProfileError as exc:
+        _cloud_error(str(exc), type(exc).__name__, json_output)
+    except Exception as exc:
+        _cloud_error("Project profile inspection failed.", type(exc).__name__, json_output)
+    _profile_report(report, json_output)
+
+
+@app.command("init-project-bindings")
+def init_project_bindings(
+    profile: Path = typer.Option(..., "--profile", help="Reusable JSON project profile."),
+    output: Path = typer.Option(..., "--output", help="New binding JSON file; never overwritten."),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Create an editable binding skeleton pinned to this profile."""
+    from exceltrust.orchestration.project_profiles import (
+        ProjectProfileError, describe_profile, load_project_profile, write_binding_template,
+    )
+    try:
+        loaded = load_project_profile(profile)
+        report = describe_profile(loaded)
+        write_binding_template(loaded, output)
+        report["binding_template_written"] = True
+    except ProjectProfileError as exc:
+        _cloud_error(str(exc), type(exc).__name__, json_output)
+    except Exception as exc:
+        _cloud_error("Project binding initialization failed.", type(exc).__name__, json_output)
+    _profile_report(report, json_output)
+
+
+@app.command("compile-project-profile")
+def compile_project(
+    profile: Path = typer.Option(..., "--profile", help="Reusable JSON project profile."),
+    bindings: Path = typer.Option(..., "--bindings", help="Explicit workbook bindings JSON."),
+    output_plan: Path | None = typer.Option(None, "--output-plan", help="New plan JSON; omit for dry run."),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Validate explicit bindings and optionally write a standard multi-worksheet plan."""
+    from exceltrust.orchestration.project_profiles import (
+        ProjectProfileError, compile_project_profile, load_project_bindings,
+        load_project_profile, write_compiled_plan,
+    )
+    try:
+        compiled = compile_project_profile(load_project_profile(profile), load_project_bindings(bindings))
+        report = compiled.summary()
+        report["plan_written"] = output_plan is not None
+        if output_plan is not None:
+            write_compiled_plan(compiled, output_plan)
+    except ProjectProfileError as exc:
+        _cloud_error(str(exc), type(exc).__name__, json_output)
+    except Exception as exc:
+        _cloud_error("Project profile compilation failed.", type(exc).__name__, json_output)
+    _profile_report(report, json_output)
+
+
+def _print_compatibility(report: dict) -> None:
+    table = Table(title="ExcelTrust Workbook Compatibility Assessment")
+    table.add_column("Metric")
+    table.add_column("Value")
+    for field in ("assessment_status", "mode", "validated_files", "original_sources_verified",
+                  "workspace_cleanup_verified", "staging_verified", "failure_stage", "error_type"):
+        table.add_row(field.replace("_", " ").title(), Text(str(report[field])))
+    console.print(table)
+    selection = report["source_selection"]
+    if selection is not None:
+        console.print("Discovered workbooks:", selection["discovered"])
+        console.print("Missing declared workbooks:", selection["missing_declared_count"])
+        console.print("Unexpected workbooks:", selection["unexpected_count"])
+        for issue in selection["issues"]:
+            console.print(Text(issue["code"]))
+            if "configured_labels" in issue:
+                console.print(Text(", ".join(issue["configured_labels"])))
+    if report["workbooks"]:
+        workbooks = Table(title="Workbook validation")
+        for heading in ("Source", "Status", "Failure stage", "Error type"):
+            workbooks.add_column(heading)
+        for item in report["workbooks"]:
+            workbooks.add_row(Text(item.get("configured_workbook", item["source_ref"])),
+                              item["status"], str(item.get("failure_stage") or ""),
+                              str(item.get("error_type") or ""))
+        console.print(workbooks)
+    if report["worksheets"]:
+        worksheets = Table(title="Worksheet and source compatibility")
+        for heading in ("Worksheet", "Source", "Status", "Rows", "Columns", "Findings"):
+            worksheets.add_column(heading)
+        def finding_text(issues):
+            parts = []
+            for issue in issues:
+                text = f"{issue['severity']}: {issue['code']}"
+                if "count" in issue:
+                    text += f" ({issue['count']})"
+                if "configured_labels" in issue:
+                    text += ": " + ", ".join(issue["configured_labels"])
+                parts.append(text)
+            return Text("; ".join(parts))
+        for sheet in report["worksheets"]:
+            worksheets.add_row(sheet["worksheet_id"], "Overall", sheet["status"],
+                               str(sheet["estimated_merged_rows"]),
+                               str(sheet["estimated_merged_columns"]), finding_text(sheet["issues"]))
+            for source in sheet["sources"]:
+                worksheets.add_row(sheet["worksheet_id"],
+                                   Text(source.get("configured_workbook", source["source_ref"])),
+                                   source["status"], str(source["rows"]), str(source["columns"]),
+                                   finding_text(source["issues"]))
+            if sheet.get("rehearsal"):
+                worksheets.add_row(sheet["worksheet_id"], "Rehearsal", sheet["rehearsal"]["rule_gate"],
+                                   str(sheet["rehearsal"]["rows"]), str(sheet["rehearsal"]["columns"]),
+                                   Text(f"{sheet['rehearsal']['artifact_count']} temporary artifacts"))
+        console.print(worksheets)
+    console.print("Read-only assessment. No destination publication or journal creation.")
+    console.print("A compatible result is not publication authorization.")
+
+
+@app.command("assess-workbooks")
+def assess_workbooks(
+    config: Path = typer.Option(..., "--config", help="Existing local or cloud pipeline configuration."),
+    batch_plan: Path = typer.Option(..., "--batch-plan", help="Multi-worksheet JSON plan."),
+    rehearse: bool = typer.Option(False, "--rehearse", help="Also privately stage and validate all reports."),
+    include_plan_labels: bool = typer.Option(
+        False, "--include-plan-labels", help="Show configured workbook/sheet/column labels; use privately."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit structured assessment evidence."),
+):
+    """Check actual workbook compatibility without publishing or writing a run journal."""
+    from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
+    from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+    try:
+        report = WorkbookCompatibilityAssessor(load_config(config)).run(
+            load_multi_worksheet_plan(batch_plan), rehearse=rehearse,
+            include_plan_labels=include_plan_labels,
+        )
+    except Exception as exc:
+        _cloud_error("Workbook assessment failed.", type(exc).__name__, json_output)
+    if json_output:
+        typer.echo(json.dumps(report, allow_nan=False))
+    else:
+        _print_compatibility(report)
+    if not report["passed"]:
+        raise typer.Exit(code=2)
+
+
 def main():
 
     app()

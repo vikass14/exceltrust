@@ -74,6 +74,209 @@ class TestMultiWorksheetPipeline(TestCase):
             self.assertEqual(sha256_file(path), digest)
         return result
 
+    def compile_reusable_profile(self):
+        from exceltrust.orchestration.project_profiles import (
+            ProjectBindings, ProjectProfile, compile_project_profile, initialise_bindings,
+            write_compiled_plan,
+        )
+        from exceltrust.orchestration.multi_worksheet_plan import load_multi_worksheet_plan
+
+        template = json.loads(json.dumps(self.payload))
+        orders = template["worksheets"][0]
+        legacy_layout = orders.pop("source_layouts")["source_2.xlsx"]
+        legacy_mapping = orders["harmonisation"].pop("source_mappings")["source_2.xlsx"]
+        profile = ProjectProfile.model_validate({
+            "profile_id": "reusable_orders",
+            "roles": [{"role_id": "standard"}, {"role_id": "legacy"}],
+            "template": template,
+            "worksheet_roles": {
+                "orders": {"source_roles": ["standard", "legacy"],
+                           "role_layouts": {"legacy": legacy_layout},
+                           "role_mappings": {"legacy": legacy_mapping}},
+                "returns": {"source_roles": ["standard"]},
+            },
+        })
+        binding = initialise_bindings(profile).model_dump(mode="json")
+        binding["sources"] = {"standard": ["source_1.xlsx"], "legacy": ["source_2.xlsx"]}
+        compiled = compile_project_profile(profile, ProjectBindings.model_validate(binding))
+        path = self.root / "compiled.json"
+        write_compiled_plan(compiled, path)
+        self.payload = load_multi_worksheet_plan(path).model_dump(mode="json")
+        return compiled
+
+    def assess(self, **options):
+        from exceltrust.orchestration.workbook_compatibility import WorkbookCompatibilityAssessor
+        result = WorkbookCompatibilityAssessor(self.config).run(
+            MultiWorksheetPlan.model_validate(self.payload), **options)
+        self.assertFalse(list(self.target.iterdir()))
+        for path, digest in self.originals.items():
+            self.assertEqual(sha256_file(path), digest)
+        self.assertFalse(list((self.root / "work").glob("run_*")))
+        return result
+
+    def test_compatibility_structural_read_only(self):
+        with patch("exceltrust.orchestration.workbook_compatibility.MultiWorksheetStager.stage") as stage:
+            result = self.assess()
+            stage.assert_not_called()
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["validated_files"], 2)
+        self.assertTrue(result["original_sources_verified"])
+        self.assertTrue(result["workspace_cleanup_verified"])
+        self.assertFalse(result["staging_verified"])
+        self.assertFalse(result["publication_attempted"])
+        self.assertNotIn("Synthetic note", json.dumps(result))
+        self.assertNotIn("source_2.xlsx", json.dumps(result))
+
+    def test_compatibility_full_rehearsal(self):
+        self.compile_reusable_profile()
+        result = self.assess(rehearse=True, include_plan_labels=True)
+        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["staging_verified"])
+        self.assertEqual([x["rehearsal"]["rows"] for x in result["worksheets"]], [4, 1])
+        self.assertIn("source_2.xlsx", json.dumps(result))
+        self.assertFalse(result["journal_created"])
+        self.assertEqual(result["published_files"], 0)
+
+    def test_compatibility_missing_columns_and_redaction(self):
+        path = self.source / "source_1.xlsx"
+        book = load_workbook(path)
+        book["Orders"]["B1"] = "PrivateField"
+        book.save(path)
+        book.close()
+        self.originals[path] = sha256_file(path)
+        result = self.assess()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["assessment_status"], "incompatible")
+        self.assertIn("required_columns_missing", json.dumps(result))
+        self.assertNotIn("PrivateField", json.dumps(result))
+        result = self.assess(include_plan_labels=True)
+        self.assertIn('"Jan"', json.dumps(result))
+        self.assertNotIn("PrivateField", json.dumps(result))
+
+    def test_compatibility_sheet_and_notes_absent(self):
+        self.payload["worksheets"][1]["sheet_name"] = "AbsentSheet"
+        self.payload["worksheets"][0]["notes_sheets"] = ["AbsentNote"]
+        result = self.assess()
+        self.assertFalse(result["passed"])
+        self.assertIn("worksheet_missing", json.dumps(result))
+        self.assertIn("required_notes_missing", json.dumps(result))
+        self.assertNotIn("AbsentNote", json.dumps(result))
+
+    def test_compatibility_rehearsal_enforces_business_rules(self):
+        self.payload["worksheets"][0]["validation_rules"]["rules"][0]["maximum"] = 1
+        self.assertTrue(self.assess()["passed"])
+        result = self.assess(rehearse=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "worksheet_staging")
+
+    def test_compatibility_extra_source_refused_before_workspace(self):
+        self.compile_reusable_profile()
+        path = self.source / "private_extra.xlsx"
+        path.write_bytes((self.source / "source_1.xlsx").read_bytes())
+        self.originals[path] = sha256_file(path)
+        result = self.assess()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["source_selection"]["unexpected_count"], 1)
+        self.assertFalse(result["workspace_created"])
+        self.assertNotIn(path.name, json.dumps(result))
+
+    def test_compatibility_cleanup_failure_blocks_success(self):
+        from exceltrust.governance.retention import TemporaryWorkspace
+        original = TemporaryWorkspace.__exit__
+
+        def fail(workspace, *args):
+            original(workspace, *args)
+            raise OSError("Synthetic cleanup failure.")
+
+        with patch.object(TemporaryWorkspace, "__exit__", fail):
+            result = self.assess(rehearse=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "workspace_cleanup")
+        self.assertFalse(result["workspace_cleanup_verified"])
+
+    @skipUnless(all(find_spec(n) for n in ("typer", "rich", "requests", "msal")),
+                "Full CLI dependencies unavailable")
+    def test_compatibility_cli_success_and_refusal(self):
+        from typer.testing import CliRunner
+        import yaml
+        from exceltrust.cli import app
+
+        config = self.root / "config.yaml"
+        config.write_text(yaml.safe_dump(self.config.model_dump(mode="json")), encoding="utf-8")
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps(self.payload), encoding="utf-8")
+        args = ["assess-workbooks", "--config", str(config), "--batch-plan", str(plan), "--json"]
+        runner = CliRunner()
+        success = runner.invoke(app, args + ["--rehearse"])
+        self.assertEqual(success.exit_code, 0, success.output)
+        self.assertTrue(json.loads(success.output)["staging_verified"])
+        self.payload["worksheets"][1]["sheet_name"] = "Absent"
+        plan.write_text(json.dumps(self.payload), encoding="utf-8")
+        blocked = runner.invoke(app, args)
+        self.assertEqual(blocked.exit_code, 2, blocked.output)
+        self.assertFalse(json.loads(blocked.output)["passed"])
+        self.assertFalse(list(self.target.iterdir()))
+
+    def test_compatibility_advanced_merged_headers(self):
+        path = self.source / "source_1.xlsx"
+        book = load_workbook(path)
+        sheet = book["Orders"]
+        sheet.insert_rows(1)
+        sheet["B1"] = "Spend"
+        sheet.merge_cells("B1:C1")
+        sheet["A1"] = "ID"
+        sheet["A2"] = None
+        sheet.merge_cells("A1:A2")
+        book.save(path)
+        book.close()
+        self.originals[path] = sha256_file(path)
+        spec = self.payload["worksheets"][0]
+        spec["table_layout"] = {"header_rows": 2, "data_end_row": 4}
+        spec["harmonisation"]["source_mappings"]["source_1.xlsx"] = {
+            "Spend | Jan": "Jan", "Spend | Feb": "Feb"}
+        result = self.assess(rehearse=True)
+        self.assertTrue(result["passed"], result)
+
+    def test_compatibility_refuses_changed_original(self):
+        from exceltrust.orchestration import workbook_compatibility as module
+        real = module.assess_layouts
+
+        def change_after_scan(*args, **kwargs):
+            result = real(*args, **kwargs)
+            with (self.source / "source_1.xlsx").open("ab") as stream:
+                stream.write(b"changed")
+            return result
+
+        with patch.object(module, "assess_layouts", side_effect=change_after_scan):
+            result = module.WorkbookCompatibilityAssessor(self.config).run(
+                MultiWorksheetPlan.model_validate(self.payload))
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "final_source_verification")
+        self.assertFalse(list(self.target.iterdir()))
+        self.assertTrue(result["workspace_cleanup_verified"])
+
+    def test_compiled_project_profile_publishes_verified_subset(self):
+        compiled = self.compile_reusable_profile()
+        result = self.execute()
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["plan_hash"], compiled.batch_plan_hash)
+        root = Path(result["output_directory"])
+        manifest = json.loads((root / "BatchManifest.json").read_text())
+        self.assertEqual([s["rows"] for s in manifest["worksheets"]], [4, 1])
+        self.assertEqual([s["source_file"] for s in manifest["worksheets"][1]["sources"]],
+                         ["source_1.xlsx"])
+        self.assertTrue(result["workspace_cleanup_verified"])
+
+    def test_compiled_profile_extra_workbook_fails_discovery(self):
+        self.compile_reusable_profile()
+        extra = self.source / "unexpected.xlsx"
+        extra.write_bytes((self.source / "source_1.xlsx").read_bytes())
+        self.originals[extra] = sha256_file(extra)
+        result = self.execute()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["failure_stage"], "discovery")
+        self.assertFalse(list(self.target.iterdir()))
+
     def test_complete_batch(self):
         result = self.execute()
         self.assertTrue(result["passed"], result)
@@ -99,6 +302,52 @@ class TestMultiWorksheetPipeline(TestCase):
         finally:
             workbook.close()
         self.assertFalse(list((self.root / "work").glob("run_*")))
+
+    def test_advanced_header_preservation_and_evidence(self):
+        path = self.source / "source_1.xlsx"
+        book = load_workbook(path)
+        sheet = book["Orders"]
+        sheet.insert_rows(1)
+        sheet["B1"] = "Spend"
+        sheet.merge_cells("B1:C1")
+        sheet["A1"] = "ID"
+        sheet["A2"] = None
+        sheet.merge_cells("A1:A2")
+        book.save(path)
+        book.close()
+        self.originals[path] = sha256_file(path)
+        spec = self.payload["worksheets"][0]
+        spec["table_layout"] = {"header_rows": 2, "data_end_row": 4}
+        spec["harmonisation"]["source_mappings"]["source_1.xlsx"] = {
+            "Spend | Jan": "Jan", "Spend | Feb": "Feb",
+        }
+        result = self.execute()
+        self.assertTrue(result["passed"], result)
+        root = Path(result["output_directory"])
+        manifest = json.loads((root / "BatchManifest.json").read_text())
+        sources = manifest["worksheets"][0]["sources"]
+        self.assertEqual(sources[0]["table_layout"]["header_rows"], 2)
+        self.assertNotIn("table_layout", sources[1])
+        folder = root / "worksheets/orders"
+        book = load_workbook(folder / "orders__merged.xlsx", read_only=True)
+        try:
+            self.assertEqual(book.active["A2"].value, "001")
+            self.assertEqual(book.active["B2"].value, 10)
+            self.assertEqual(book.active.max_row, 5)
+        finally:
+            book.close()
+        report = next(folder.glob("*ProcessingSummary.xlsx"))
+        book = load_workbook(report, read_only=True)
+        try:
+            rows = list(book["worksheet_layouts"].values)
+            self.assertEqual(rows[1][:8], ("source_1.xlsx", "Orders", 1, 2, 3, 4, 1, 3))
+        finally:
+            book.close()
+
+    def test_invalid_advanced_layout_blocks_all_publication(self):
+        self.payload["worksheets"][0]["table_layout"] = {"header_rows": 2}
+        self.assertFalse(self.execute()["passed"])
+        self.assertFalse(list(self.target.iterdir()))
 
     def test_explicit_confirmation(self):
         with self.assertRaises(PipelineError):
