@@ -10,9 +10,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from exceltrust.config import PipelineConfig
-
+from exceltrust.orchestration.workbook_processor import (
+    WorkbookProcessor,
+)
 from exceltrust.exceptions import PipelineError
-
+from exceltrust.orchestration.cloud_execution import (
+    CloudPreviewExecutor,
+)
 from exceltrust.governance.checksum import sha256_file
 from exceltrust.governance.audit import AuditTrail
 from exceltrust.reporting.manager import ReportingManager
@@ -28,7 +32,11 @@ from exceltrust.models import (
     SourceType,
     Severity,
 )
+from exceltrust.orchestration.connector_runtime import (
+    ConnectorRuntime,
+)
 
+from exceltrust.models import FileMetadata
 from exceltrust.validation.integrity import (
     assert_file_integrity,
 )
@@ -57,6 +65,7 @@ class ExcelTrustPipeline:
     def __init__(self, config: PipelineConfig):
 
         self.config = config
+        self.workbook_processor = WorkbookProcessor(config)
 
         self.run_id = str(uuid4())
 
@@ -121,8 +130,31 @@ class ExcelTrustPipeline:
 
             raise PipelineError(
                 "This integration supports .xlsx files only."
-            )
+           )
+    def preview_cloud(self) -> dict:
+        """Execute read-only cloud workbook processing."""
+        executor = CloudPreviewExecutor(
+        self.config,
+        processor=self.workbook_processor,
+    )
+        return executor.run()
+    def publish_cloud(self, *, confirm_publication: bool = False) -> dict:
+        """Explicitly run journal-backed cloud publication; never implicit."""
+        from exceltrust.orchestration.cloud_publication_execution import (
+            CloudPublicationExecutor,
+        )
 
+        executor = CloudPublicationExecutor(
+            self.config,
+            processor=self.workbook_processor,
+        )
+        return executor.run(confirm_publication=confirm_publication)
+
+    def discover_sources(self) -> list[FileMetadata]:
+        """Discover sources through the configured storage provider."""
+        runtime = ConnectorRuntime(self.config)
+        with runtime.session():
+            return runtime.discover()
     def discover(self) -> list[Path]:
 
         root = Path(

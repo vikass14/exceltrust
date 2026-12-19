@@ -1,0 +1,12 @@
+{
+  "sheet_name": "Data",
+  "header_row": 1,
+  "duplicate_key_columns": ["ID"],
+  "long_id_columns": ["ID"],
+  "long_value_columns": ["Score", "Flag"],
+  "notes_sheets": ["Notes"],
+  "require_notes": false,
+  "max_sources": 100,
+  "max_total_source_bytes": 536870912,
+  "max_cells_per_stage": 1000000
+}

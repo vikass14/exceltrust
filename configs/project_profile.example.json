@@ -1,0 +1,55 @@
+{
+  "version": "1.0",
+  "profile_id": "multi_store_reporting",
+  "description": "Synthetic example for recurring reports with two workbook formats.",
+  "roles": [
+    {"role_id": "standard", "min_files": 1, "max_files": 50},
+    {"role_id": "legacy", "min_files": 0, "max_files": 50}
+  ],
+  "template": {
+    "worksheets": [
+      {
+        "worksheet_id": "orders",
+        "sheet_name": "Orders",
+        "header_row": 2,
+        "table_layout": {"header_rows": 2, "first_column": 1, "last_column": 3},
+        "harmonisation": {
+          "canonical_columns": ["OrderID", "January", "February"],
+          "required_columns": ["OrderID", "January", "February"]
+        },
+        "duplicate_key_columns": ["OrderID"],
+        "long_id_columns": ["OrderID"],
+        "long_value_columns": ["January", "February"],
+        "validation_rules": {
+          "rules": [
+            {"name": "id_required", "type": "not_null", "column": "OrderID"},
+            {"name": "valid_january", "type": "range", "column": "January", "minimum": 0, "maximum": 1000000}
+          ]
+        }
+      },
+      {
+        "worksheet_id": "returns",
+        "sheet_name": "Returns",
+        "duplicate_key_columns": ["ReturnID"]
+      }
+    ],
+    "max_sources": 100
+  },
+  "worksheet_roles": {
+    "orders": {
+      "source_roles": ["standard", "legacy"],
+      "role_layouts": {
+        "legacy": {"sheet_name": "Sales", "header_row": 2}
+      },
+      "role_mappings": {
+        "standard": {
+          "ID": "OrderID",
+          "Spend | January": "January",
+          "Spend | February": "February"
+        },
+        "legacy": {"Order Number": "OrderID"}
+      }
+    },
+    "returns": {"source_roles": ["standard"]}
+  }
+}

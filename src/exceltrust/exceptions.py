@@ -137,3 +137,21 @@ class ReportingError(ExcelTrustError):
 
 class PipelineError(ExcelTrustError):
     """Pipeline execution failure."""
+class RemotePublicationUncertainError(UploadError):
+    """Remote publication may have occurred but is unconfirmed."""
+
+
+class RemoteVerificationError(UploadError):
+    """Remote output failed post-publication verification."""
+
+
+class UnsafeRemoteURLError(ConnectorError):
+    """Remote URL failed security validation."""
+
+
+class RemoteIdentityError(ConnectorError):
+    """Remote item identity differs from expected metadata."""
+
+
+class RemoteFolderCreationUncertainError(ConnectorError):
+    """Remote folder creation may have occurred but was not verified."""

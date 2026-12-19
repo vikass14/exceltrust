@@ -1,0 +1,41 @@
+{
+  "version": "1.0",
+  "worksheets": [
+    {
+      "worksheet_id": "orders",
+      "sheet_name": "Orders",
+      "header_row": 1,
+      "source_layouts": {
+        "store_b.xlsx": {"sheet_name": "Sales", "header_row": 2}
+      },
+      "harmonisation": {
+        "canonical_columns": ["OrderID", "January", "February"],
+        "required_columns": ["OrderID", "January", "February"],
+        "source_mappings": {
+          "store_b.xlsx": {"Order Number": "OrderID"}
+        }
+      },
+      "duplicate_key_columns": ["OrderID"],
+      "long_id_columns": ["OrderID"],
+      "long_value_columns": ["January", "February"],
+      "notes_sheets": ["Notes"],
+      "require_notes": true,
+      "validation_rules": {
+        "rules": [
+          {"name": "order_id_present", "type": "not_null", "column": "OrderID"},
+          {"name": "january_nonnegative", "type": "range", "column": "January", "minimum": 0, "maximum": 1000000}
+        ]
+      }
+    },
+    {
+      "worksheet_id": "returns",
+      "sheet_name": "Returns",
+      "duplicate_key_columns": ["ReturnID"]
+    }
+  ],
+  "max_sources": 100,
+  "max_total_source_bytes": 536870912,
+  "max_cells_per_stage": 1000000,
+  "max_total_merged_cells": 3000000,
+  "max_total_output_bytes": 536870912
+}

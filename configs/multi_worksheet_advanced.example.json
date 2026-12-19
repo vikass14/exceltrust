@@ -1,0 +1,42 @@
+{
+  "version": "1.0",
+  "worksheets": [
+    {
+      "worksheet_id": "orders",
+      "sheet_name": "Orders",
+      "header_row": 2,
+      "table_layout": {
+        "header_rows": 2,
+        "first_column": 1,
+        "last_column": 3,
+        "data_start_row": 4,
+        "data_end_row": 5,
+        "header_separator": " | ",
+        "expand_merged_headers": true
+      },
+      "source_layouts": {
+        "store_b.xlsx": {
+          "sheet_name": "Sales",
+          "header_row": 2
+        }
+      },
+      "harmonisation": {
+        "canonical_columns": ["OrderID", "January", "February"],
+        "required_columns": ["OrderID", "January", "February"],
+        "source_mappings": {
+          "store_a.xlsx": {
+            "ID": "OrderID",
+            "Spend | January": "January",
+            "Spend | February": "February"
+          },
+          "store_b.xlsx": {
+            "Order Number": "OrderID"
+          }
+        }
+      },
+      "duplicate_key_columns": ["OrderID"],
+      "long_id_columns": ["OrderID"],
+      "long_value_columns": ["January", "February"]
+    }
+  ]
+}
